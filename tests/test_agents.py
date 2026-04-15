@@ -1,0 +1,90 @@
+"""
+Agent output structure tests.
+All CrewAI / Ollama calls are mocked — no network required.
+"""
+import json
+from unittest.mock import MagicMock, patch
+
+from app.agents.coach import run_coach
+from app.agents.evaluator import EvaluationOutput, run_evaluator
+from app.agents.opponent import run_opponent
+from app.agents.researcher import ResearchOutput, run_researcher
+from app.agents.summarizer import run_summarizer
+
+
+def _make_crew_mock(return_value: str):
+    """Return a mock that makes Crew().kickoff() return return_value."""
+    mock_crew_instance = MagicMock()
+    mock_crew_instance.kickoff.return_value = return_value
+    mock_crew_cls = MagicMock(return_value=mock_crew_instance)
+    return mock_crew_cls
+
+
+FAKE_RESEARCH_JSON = json.dumps(
+    {
+        "pro": [{"claim": "UBI reduces poverty", "reasoning": "It provides a floor income."}],
+        "con": [{"claim": "UBI is expensive", "reasoning": "Funding it requires major tax increases."}],
+    }
+)
+
+FAKE_EVAL_JSON = json.dumps(
+    {
+        "clarity": 4,
+        "logical_consistency": 3,
+        "evidence_quality": 4,
+        "rebuttal_strength": 3,
+        "summary": "The user made solid arguments overall.",
+    }
+)
+
+
+@patch("app.agents.researcher.Crew")
+@patch("app.agents.researcher.Agent")
+def test_researcher_output_structure(mock_agent, mock_crew):
+    mock_crew.return_value.kickoff.return_value = FAKE_RESEARCH_JSON
+    result = run_researcher("Universal Basic Income")
+    assert isinstance(result, ResearchOutput)
+    assert len(result.pro) >= 1
+    assert len(result.con) >= 1
+    assert result.pro[0].claim
+    assert result.pro[0].reasoning
+
+
+@patch("app.agents.coach.Crew")
+@patch("app.agents.coach.Agent")
+def test_coach_returns_string(mock_agent, mock_crew):
+    mock_crew.return_value.kickoff.return_value = "Structure is good. Clarity needs work. Try adding evidence."
+    result = run_coach(topic="UBI", user_input="UBI helps everyone", history="")
+    assert isinstance(result, str)
+    assert len(result) > 0
+
+
+@patch("app.agents.opponent.Crew")
+@patch("app.agents.opponent.Agent")
+def test_opponent_returns_string(mock_agent, mock_crew):
+    mock_crew.return_value.kickoff.return_value = "UBI would cause inflation."
+    result = run_opponent(topic="UBI", user_input="UBI helps everyone", history="")
+    assert isinstance(result, str)
+    assert len(result) > 0
+
+
+@patch("app.agents.summarizer.Crew")
+@patch("app.agents.summarizer.Agent")
+def test_summarizer_returns_string(mock_agent, mock_crew):
+    mock_crew.return_value.kickoff.return_value = "The user argued for UBI while the opponent raised cost concerns."
+    result = run_summarizer(turns_text="[USER]: UBI is good\n[OPPONENT]: Too expensive")
+    assert isinstance(result, str)
+    assert len(result) > 0
+
+
+@patch("app.agents.evaluator.Crew")
+@patch("app.agents.evaluator.Agent")
+def test_evaluator_output_structure(mock_agent, mock_crew):
+    mock_crew.return_value.kickoff.return_value = FAKE_EVAL_JSON
+    result = run_evaluator(history_text="[USER]: UBI is good")
+    assert isinstance(result, EvaluationOutput)
+    assert 1 <= result.clarity <= 5
+    assert 1 <= result.logical_consistency <= 5
+    assert 1 <= result.evidence_quality <= 5
+    assert 1 <= result.rebuttal_strength <= 5
+    assert isinstance(result.summary, str)

@@ -1,0 +1,59 @@
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+debate.db
+
+# Logs
+*.log
+logs/
+
+# Alembic
+.alembic_history
+
+# OS files
+.DS_Store
+.AppleDouble
+.LSOverride
+*.sublime-workspace
+
+# Temporary files
+*.tmp
+.cache/
+
+# Docker-related (local overrides only; don't ignore compose files)
+# Leave docker-compose.yml and Dockerfile tracked

@@ -1,0 +1,13 @@
+crewai           # Multi-agent orchestration framework
+crewai-tools     # CrewAI tool utilities (required by crewai)
+fastapi          # HTTP API framework for OpenAI-compatible endpoint
+uvicorn[standard]  # ASGI server to run FastAPI
+pydantic         # Data validation for agent outputs and API schemas
+pydantic-settings   # Settings management from env vars
+sqlalchemy       # ORM for session/turn/evaluation persistence
+alembic          # Database migration management
+psycopg2-binary  # PostgreSQL driver for SQLAlchemy
+httpx            # Async HTTP client used by FastAPI test client
+pytest           # Test runner
+pytest-asyncio   # Async test support for FastAPI routes
+tiktoken         # Token counting for history compression trigger

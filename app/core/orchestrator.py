@@ -1,0 +1,225 @@
+import logging
+import uuid
+from collections.abc import Callable
+from datetime import datetime
+
+from pydantic import BaseModel
+
+from app.agents.coach import run_coach
+from app.agents.evaluator import EvaluationOutput, run_evaluator
+from app.agents.opponent import run_opponent
+from app.agents.summarizer import run_summarizer
+from app.core import token_counter, validator
+from app.db.models import Evaluation, Session, Turn
+from app.db.session import SessionLocal
+
+logger = logging.getLogger(__name__)
+
+_EXIT_COMMANDS = {"exit", "quit"}
+
+
+class TurnResult(BaseModel):
+    opponent: str
+    coach: str
+    evaluation: EvaluationOutput | None = None
+
+
+def _format_history(turns: list[Turn]) -> str:
+    """Render a list of Turn rows as a readable string for prompt injection."""
+    lines = []
+    for t in turns:
+        lines.append(f"[{t.role.upper()}]: {t.content}")
+    return "\n".join(lines)
+
+
+def _compress_if_needed(session_id: uuid.UUID) -> None:
+    """Run the Summarizer if active token count exceeds the threshold."""
+    if not token_counter.exceeds_threshold(session_id):
+        return
+
+    logger.info("Token threshold exceeded for session %s — compressing.", session_id)
+    active_turns = token_counter.get_oldest_active_turns(session_id)
+    turns_text = _format_history(active_turns)
+    summary = run_summarizer(turns_text)
+
+    with SessionLocal() as db:
+        # Write the summary row
+        summary_turn = Turn(
+            session_id=session_id,
+            role="summarizer",
+            content=summary,
+            token_count=token_counter.count_tokens(summary),
+            is_archived=False,
+            created_at=datetime.utcnow(),
+        )
+        db.add(summary_turn)
+
+        # Archive the turns that were summarised
+        for turn in active_turns:
+            turn_in_db = db.get(Turn, turn.id)
+            if turn_in_db:
+                turn_in_db.is_archived = True
+
+        db.commit()
+
+
+def get_or_create_session(
+    session_id: str,
+    topic: str,
+    mode: str,
+) -> uuid.UUID:
+    """
+    Resolve an existing session or create a new one.
+
+    `session_id` is a string key derived by the caller (API layer uses a hash;
+    CLI generates a UUID string). Returns the UUID of the session row.
+    """
+    # Try to interpret session_id as a UUID first
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        # For hash-derived IDs from the API layer, store as a deterministic UUID
+        sid = uuid.uuid5(uuid.NAMESPACE_DNS, session_id)
+
+    with SessionLocal() as db:
+        existing = db.get(Session, sid)
+        if existing:
+            return existing.id
+
+        new_session = Session(
+            id=sid,
+            topic=topic,
+            mode=mode,
+            created_at=datetime.utcnow(),
+        )
+        db.add(new_session)
+        db.commit()
+        logger.info("Created session %s (topic=%r, mode=%r)", sid, topic, mode)
+
+    return sid
+
+
+def handle_turn(
+    session_id: uuid.UUID,
+    user_input: str,
+    on_chunk: Callable[[str], None] | None = None,
+    status_callback: Callable[[str], None] | None = None,
+) -> TurnResult:
+    """
+    Process one user turn through the full agent pipeline.
+
+    Sequence (conversational mode):
+      1. Validate input
+      2. If exit command → evaluate and return
+      3. Write user turn to DB
+      4. Compress history if needed
+      5. Run Opponent
+      6. Write opponent turn
+      7. Run Coach
+      8. Write coach turn
+      9. Compress again if needed
+      10. Return TurnResult
+    """
+    clean_input = validator.validate(user_input)
+
+    # Retrieve session to get topic
+    with SessionLocal() as db:
+        session = db.get(Session, session_id)
+        if session is None:
+            raise ValueError(f"Session {session_id} not found.")
+        topic = session.topic
+        mode = session.mode
+
+    # Handle exit
+    if clean_input.lower() in _EXIT_COMMANDS:
+        with SessionLocal() as db:
+            all_turns = (
+                db.query(Turn)
+                .filter(Turn.session_id == session_id)
+                .order_by(Turn.created_at)
+                .all()
+            )
+        history_text = _format_history(all_turns)
+        evaluation = run_evaluator(history_text, on_chunk=on_chunk)
+
+        with SessionLocal() as db:
+            eval_row = Evaluation(
+                session_id=session_id,
+                clarity=evaluation.clarity,
+                logical_consistency=evaluation.logical_consistency,
+                evidence_quality=evaluation.evidence_quality,
+                rebuttal_strength=evaluation.rebuttal_strength,
+                summary=evaluation.summary,
+                created_at=datetime.utcnow(),
+            )
+            db.add(eval_row)
+            db.commit()
+
+        return TurnResult(opponent="", coach="", evaluation=evaluation)
+
+    # Write user turn
+    user_tokens = token_counter.count_tokens(clean_input)
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="user",
+                content=clean_input,
+                token_count=user_tokens,
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+
+    # Compress if needed before running agents
+    _compress_if_needed(session_id)
+
+    # Fetch active history for agents
+    active_turns = token_counter.get_oldest_active_turns(session_id)
+    history_text = _format_history(active_turns)
+
+    # Run Opponent
+    if on_chunk:
+        on_chunk("\nOpponent: ")
+    opponent_output = run_opponent(
+        topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
+    )
+
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="opponent",
+                content=opponent_output,
+                token_count=token_counter.count_tokens(opponent_output),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+
+    # Run Coach
+    if on_chunk:
+        on_chunk("\n\nCoach: ")
+    coach_output = run_coach(
+        topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
+    )
+
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="coach",
+                content=coach_output,
+                token_count=token_counter.count_tokens(coach_output),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+
+    # Compress again after writing new turns
+    _compress_if_needed(session_id)
+
+    return TurnResult(opponent=opponent_output, coach=coach_output, evaluation=None)

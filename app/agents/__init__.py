@@ -1,0 +1,65 @@
+"""Shared LLM factory, event listener, and crew runner for all agents."""
+
+from collections.abc import Callable
+
+from crewai import LLM, Agent, Crew, Task
+from crewai.events import BaseEventListener, LLMStreamChunkEvent
+
+from app.config import settings
+
+
+def make_llm() -> LLM:
+    """Construct the shared LLM instance for all agents.
+
+    Reads model, base URL, and thinking preference from settings.  The ``think``
+    flag is passed via ``extra_body`` so Ollama receives it in the raw request
+    body; this is necessary because Ollama uses an OpenAI-compatible API that
+    does not accept ``thinking`` as a named parameter on ``Completions.create()``.
+    The CrewAI LLM ``thinking`` constructor field is only forwarded correctly by
+    litellm for Anthropic models.  ``stream=True`` enables token-by-token
+    streaming via LLMStreamChunkEvent listeners.
+    """
+    kwargs: dict = {}
+    if not settings.ollama_thinking:
+        kwargs["extra_body"] = {"think": False}
+
+    return LLM(
+        model=f"ollama/{settings.ollama_model}",
+        base_url=settings.ollama_base_url,
+        stream=True,
+        **kwargs,
+    )
+
+
+class _ChunkListener(BaseEventListener):
+    """Forwards LLM stream chunks for one agent to an on_chunk callback."""
+
+    def __init__(self, agent_id: str, on_chunk: Callable[[str], None]) -> None:
+        super().__init__()
+        self._agent_id = agent_id
+        self._on_chunk = on_chunk
+
+    def setup_listeners(self, crewai_event_bus) -> None:  # type: ignore[override]
+        @crewai_event_bus.on(LLMStreamChunkEvent)
+        def on_llm_stream_chunk(source, event: LLMStreamChunkEvent) -> None:
+            if str(event.agent_id) == self._agent_id:
+                self._on_chunk(event.chunk)
+
+
+def run_crew(
+    agent: Agent,
+    task: Task,
+    on_chunk: Callable[[str], None] | None = None,
+) -> str:
+    """Run a single-agent crew, forwarding tokens via on_chunk when provided.
+
+    Instantiating _ChunkListener registers the handler on the event bus before
+    kickoff so no events are missed.  The reference is kept alive for the
+    duration of the call even though it is otherwise unused.
+    """
+    _listener = (
+        _ChunkListener(str(agent.id), on_chunk) if on_chunk else None
+    )  # noqa: F841
+    crew = Crew(agents=[agent], tasks=[task], verbose=False)
+    result = crew.kickoff()
+    return str(result).strip()
