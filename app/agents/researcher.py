@@ -1,23 +1,26 @@
 """Researcher agent: generates balanced pro/con arguments for a debate topic."""
-import json
 import logging
 from collections.abc import Callable
 
-from crewai import Agent, Task
+from crewai import Agent, Crew, Task
 from pydantic import BaseModel
 
-from app.agents import make_llm, run_crew
+from app.agents import make_llm, _ChunkListener
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
 
 
 class Argument(BaseModel):
+    """A single debate argument with a claim and its reasoning."""
+
     claim: str
     reasoning: str
 
 
 class ResearchOutput(BaseModel):
+    """Structured output from the Researcher agent: three pro and three con arguments."""
+
     pro: list[Argument]
     con: list[Argument]
 
@@ -45,18 +48,25 @@ def run_researcher(
 
     task = Task(
         description=prompt,
-        expected_output="A JSON object with 'pro' and 'con' lists of argument objects.",
+        expected_output="Exactly 3 pro and 3 con arguments with claim and reasoning.",
         agent=agent,
+        output_pydantic=ResearchOutput,
     )
 
-    raw = run_crew(agent, task, on_chunk=on_chunk)
+    _listener = (
+        _ChunkListener(str(agent.id), on_chunk) if on_chunk else None
+    )  # noqa: F841
+    crew = Crew(agents=[agent], tasks=[task], verbose=False)
+    result = crew.kickoff()
 
-    # Extract JSON from the response (model may wrap it in prose)
-    start = raw.find("{")
-    end = raw.rfind("}") + 1
-    if start == -1 or end == 0:
-        logger.error("Researcher returned no JSON: %s", raw)
-        raise ValueError("Researcher agent returned no parseable JSON output.")
+    output: ResearchOutput = result.pydantic
+    _validate_counts(output)
+    return output
 
-    data = json.loads(raw[start:end])
-    return ResearchOutput.model_validate(data)
+
+def _validate_counts(output: ResearchOutput) -> None:
+    for side, args in (("pro", output.pro), ("con", output.con)):
+        if len(args) != 3:
+            raise ValueError(
+                f"Researcher returned {len(args)} {side} arguments; expected exactly 3."
+            )

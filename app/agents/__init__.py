@@ -19,9 +19,22 @@ def make_llm() -> LLM:
     litellm for Anthropic models.  ``stream=True`` enables token-by-token
     streaming via LLMStreamChunkEvent listeners.
     """
-    kwargs: dict = {}
+    extra_body: dict = {}
     if not settings.ollama_thinking:
-        kwargs["extra_body"] = {"think": False}
+        extra_body["think"] = False
+    options: dict = {}
+    if settings.ollama_num_gpu is not None:
+        options["num_gpu"] = settings.ollama_num_gpu
+    if settings.ollama_num_thread is not None:
+        options["num_thread"] = settings.ollama_num_thread
+    if settings.ollama_num_ctx is not None:
+        options["num_ctx"] = settings.ollama_num_ctx
+    if options:
+        extra_body["options"] = options
+
+    kwargs: dict = {}
+    if extra_body:
+        kwargs["extra_body"] = extra_body
 
     return LLM(
         model=f"ollama/{settings.ollama_model}",

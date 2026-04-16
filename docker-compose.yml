@@ -5,19 +5,12 @@ services:
       - debate_net
     volumes:
       - ollama_data:/root/.ollama
+    env_file:
+      - .env
     entrypoint:
       - /bin/sh
       - -c
-      - "ollama serve & sleep 5 && ollama pull gemma4 && wait"
-    environment:
-      # Use all available CPU threads for CPU-side work
-      OLLAMA_NUM_THREAD: "8"
-      # Quantize KV cache to reduce memory bandwidth on both CPU and GPU
-      OLLAMA_KV_CACHE_TYPE: "q8_0"
-      # Enable flash attention for faster GPU attention computation
-      OLLAMA_FLASH_ATTENTION: "1"
-      # Keep model loaded in VRAM between requests (never unload)
-      OLLAMA_KEEP_ALIVE: "-1"
+      - "ollama serve & sleep 5 && ollama pull ${OLLAMA_MODEL} && wait"
     healthcheck:
       test: ["CMD", "ollama", "list"]
       interval: 30s
