@@ -1,0 +1,52 @@
+❯ docker compose exec app sh -c "PYTHONPATH=/workspace python app/main.py --mode conversational --topic 'Accountability of developers for black-box decisions made by autonomous AI'" 2>&1
+
+How would you like to practice?
+  1. Coach mode — present your argument, get feedback
+  2. Opponent mode — debate against the AI
+Enter choice: 2
+
+Who should open the debate?
+  1. I will present the first argument
+  2. The opponent should open
+Enter choice: 2
+
+Debate topic: Accountability of developers for black-box decisions made by autonomous AI
+Debate against the AI opponent.
+Type 'exit' or 'quit' to end the session and receive an evaluation.
+
+
+Opponent: The notion that a system’s inscrutable operational complexity, the dreaded "black box," somehow excuses the architect of that system is an evasion of fundamental legal truth. We are not debating machine capability; we are debating human responsibility. An algorithm, regardless of its deep neural network layers, is a product of human design, data selection, and training protocols, and therefore, the liability must be traced to the point of origin—the developer. To allow opacity to shield the developer is to create a perfect legal vacuum, where catastrophic failures resulting from demonstrable negligence, failure to stress-test, or inadequate incorporation of ethical guardrails fall into a chasm of absolute unaccountability, a vacuum society cannot afford. Accountability demands that the primary onus remains on the developers to prove not merely that the AI *can* function, but that it can function *safely and predictably* within all designated operational parameters, rendering the burden of proof absolute and traceable back to the development house.
+
+You: That's not how software system works. There have been instances where companies like Google who has brilliant pools of engineers and robust process set in place, have suffered several downtimes in the past few years which were catastrophic. The software systems are rigorously tested but edge conditions can arise any time. It's not like developers don't test their code, but despite that, the bugs are hidden. There is a principle in software testing called absence of errors fallacy which is one among 7 of those foundational testing principles.
+
+Opponent: Your reliance on the technical impossibility of testing for all potential failures, citing fallacies and "edge conditions," fundamentally misrepresents the nature of legal negligence; the law does not demand perfect prediction, but rather adherence to a standard of reasonable duty of care. Merely stating that a system can fail due to hidden bugs does not absolve the developer, because the legal standard hinges not on achieving technological infallibility, but on demonstrating adequate risk management, rigorous documentation of known failure modes, and the incorporation of defensive safeguards sufficient to handle all *foreseeable* risks associated with the system's intended deployment scope, thereby reframing the debate from technical testing limitations to demonstrable professional accountability.
+
+You: I am perfectly on your side when you talk about negligence. But how you define negligence can be very subjective. Two Quality Assurance engineers spending same time for testing a feature can come up with different sets of test results. If we add a third person, he may get completely different sets of testing. That's why, there are phases in software development like early rollout to alpha testers, beta testers, and so on. Now, it's up to the user who wants to use the limited tested system. The user can be a government or a general app user. Furthermore, take real example of Ariane 5 Flight 401 disaster. Everything was tested extensively but nobody forsaw the integer overflow bug which was identified with extensive investigation aftermath. You really cannot blame a developer for something like that if happens on the autonomous AI considering the dynamic nature of it.
+
+Opponent: The invocation of historical hardware catastrophes, such as the Ariane 5 disaster, does not establish a legal immunity for advanced autonomous systems because it confuses a limited, deterministic engineering failure with the inherent, systemic risks of massive AI deployment, nor does it negate the developer's duty to create bounded systems. Your argument that unpredictable dynamic conditions absolve the developer ignores the fundamental legal duty to implement robust architectural fail-safes; the developer must prove they have engineered for the *mechanism* of failure—the fallback state, the operational limits, and the immediate cessation of function—not just the perfect operation, thereby transforming the focus from predicting every possible input bug to guaranteeing predictable, controlled *failure modes* that are legally manageable, regardless of external complexity or user phase.
+
+You: However you cannot decide on the behavior of a black box autonomous AI agents. The developers build the architecture but the AI determines its own logic. How many guards can you put? There is no limit. The vulnerabilities are only known when detected for the first time. Furthermore, AI also learns after deployment. So, it might also depend on how the user uses this system. Startups cannot afford the insurance or the legal risks. This will limit the AI development to massive tech giants with deep pockets.
+
+Opponent: The claim that an autonomous AI's emergent logic makes its behavior unpredictably uncontrollable fails to separate the operational architecture from the inherent limitations imposed during the development lifecycle. When developers deploy a "black box," they do not simply release a piece of magic; they integrate highly trained models based on curated, biased, and limited datasets within a specific operational environment, thus establishing a narrow *sphere of potential risk* that is legally foreseeable. The developer's continuing duty of care does not expire simply because the system is learning; rather, it mandates continuous monitoring and demonstrable mitigation strategies for the known and *statistically predictable* failure modes arising from training data bias, insufficient guardrail placement, and the failure to implement mechanisms that constrain emergent behavior to predefined, safe parameters, thereby keeping the legal burden focused not on the model's internal mystery, but on the quality, vetting, and bounded deployment of the model itself.
+
+You: quit
+Evaluating your session (this may take a moment)...
+
+```json
+{
+  "clarity": 4,
+  "logical_consistency": 4,
+  "evidence_quality": 3,
+  "rebuttal_strength": 4,
+  "summary": "The user delivered a highly technical and consistently argued case centered on the inherent limits of prediction and testing in autonomous AI systems. The argument structure was strong, successfully maintaining the focus on the 'black box' nature of modern technology. Rebuttally, the user effectively challenged the opponent’s narrowing definitions of 'negligence' by citing systemic impossibilities. Overall, the performance was marked by detailed argumentation rather than simple legal appeal."
+}
+```
+
+=== Session Evaluation ===
+Clarity:              4/5
+Logical Consistency:  4/5
+Evidence Quality:     3/5
+Rebuttal Strength:    4/5
+
+The user delivered a highly technical and consistently argued case centered on the inherent limits of prediction and testing in autonomous AI systems. The argument structure was strong, successfully maintaining the focus on the 'black box' nature of modern technology. Rebuttally, the user effectively challenged the opponent’s narrowing definitions of 'negligence' by citing systemic impossibilities. Overall, the performance was marked by detailed argumentation rather than simple legal appeal.
+

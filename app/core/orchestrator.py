@@ -7,7 +7,8 @@ from pydantic import BaseModel
 
 from app.agents.coach import run_coach
 from app.agents.evaluator import EvaluationOutput, run_evaluator
-from app.agents.opponent import run_opponent
+from app.agents.opponent import run_opponent, run_opponent_opening
+from app.agents.researcher import ResearchOutput
 from app.agents.summarizer import run_summarizer
 from app.core import token_counter, validator
 from app.db.models import Evaluation, Session, Turn
@@ -19,8 +20,8 @@ _EXIT_COMMANDS = {"exit", "quit"}
 
 
 class TurnResult(BaseModel):
-    opponent: str
-    coach: str
+    opponent: str = ""
+    coach: str = ""
     evaluation: EvaluationOutput | None = None
 
 
@@ -97,6 +98,76 @@ def get_or_create_session(
         logger.info("Created session %s (topic=%r, mode=%r)", sid, topic, mode)
 
     return sid
+
+
+def persist_research(session_id: uuid.UUID, output: ResearchOutput) -> None:
+    """Write the researcher's structured output as a Turn row (role='researcher')."""
+    content = output.model_dump_json()
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="researcher",
+                content=content,
+                token_count=token_counter.count_tokens(content),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+    logger.info("Persisted research output for session %s.", session_id)
+
+
+def persist_position(session_id: uuid.UUID, chosen_position: str) -> None:
+    """Write the user's chosen debate position as a system turn in the history."""
+    content = f"The user is arguing the following position: {chosen_position}"
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="system",
+                content=content,
+                token_count=token_counter.count_tokens(content),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+    logger.info("Persisted position for session %s.", session_id)
+
+
+def generate_opponent_opening(
+    session_id: uuid.UUID,
+    on_chunk: Callable[[str], None] | None = None,
+) -> str:
+    """
+    Generate and persist the opponent's opening argument for debates where the
+    LLM goes first (before the user has spoken).
+    """
+    with SessionLocal() as db:
+        session = db.get(Session, session_id)
+        if session is None:
+            raise ValueError(f"Session {session_id} not found.")
+        topic = session.topic
+
+    if on_chunk:
+        on_chunk("\nOpponent: ")
+    opening = run_opponent_opening(topic=topic, on_chunk=on_chunk)
+
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="opponent",
+                content=opening,
+                token_count=token_counter.count_tokens(opening),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+
+    return opening
 
 
 def handle_turn(
@@ -179,45 +250,45 @@ def handle_turn(
     active_turns = token_counter.get_oldest_active_turns(session_id)
     history_text = _format_history(active_turns)
 
-    # Run Opponent
-    if on_chunk:
-        on_chunk("\nOpponent: ")
-    opponent_output = run_opponent(
-        topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
-    )
+    opponent_output = ""
+    coach_output = ""
 
-    with SessionLocal() as db:
-        db.add(
-            Turn(
-                session_id=session_id,
-                role="opponent",
-                content=opponent_output,
-                token_count=token_counter.count_tokens(opponent_output),
-                is_archived=False,
-                created_at=datetime.utcnow(),
-            )
+    if mode == "opponent":
+        if on_chunk:
+            on_chunk("\nOpponent: ")
+        opponent_output = run_opponent(
+            topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
         )
-        db.commit()
-
-    # Run Coach
-    if on_chunk:
-        on_chunk("\n\nCoach: ")
-    coach_output = run_coach(
-        topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
-    )
-
-    with SessionLocal() as db:
-        db.add(
-            Turn(
-                session_id=session_id,
-                role="coach",
-                content=coach_output,
-                token_count=token_counter.count_tokens(coach_output),
-                is_archived=False,
-                created_at=datetime.utcnow(),
+        with SessionLocal() as db:
+            db.add(
+                Turn(
+                    session_id=session_id,
+                    role="opponent",
+                    content=opponent_output,
+                    token_count=token_counter.count_tokens(opponent_output),
+                    is_archived=False,
+                    created_at=datetime.utcnow(),
+                )
             )
+            db.commit()
+    else:  # "coach" (default for conversational)
+        if on_chunk:
+            on_chunk("\nCoach: ")
+        coach_output = run_coach(
+            topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
         )
-        db.commit()
+        with SessionLocal() as db:
+            db.add(
+                Turn(
+                    session_id=session_id,
+                    role="coach",
+                    content=coach_output,
+                    token_count=token_counter.count_tokens(coach_output),
+                    is_archived=False,
+                    created_at=datetime.utcnow(),
+                )
+            )
+            db.commit()
 
     # Compress again after writing new turns
     _compress_if_needed(session_id)
