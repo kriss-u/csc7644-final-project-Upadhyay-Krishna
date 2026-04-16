@@ -1,4 +1,4 @@
-"""Researcher agent: generates balanced pro/con arguments for a debate topic."""
+"""Researcher agent: generates named debate sides with supporting arguments."""
 import logging
 from collections.abc import Callable
 
@@ -18,25 +18,34 @@ class Argument(BaseModel):
     reasoning: str
 
 
-class ResearchOutput(BaseModel):
-    """Structured output from the Researcher agent: three pro and three con arguments."""
+class DebateSide(BaseModel):
+    """One side of a debate: a descriptive name and its supporting arguments."""
 
-    pro: list[Argument]
-    con: list[Argument]
+    side: str
+    arguments: list[Argument]
+
+
+class ResearchOutput(BaseModel):
+    """Structured output from the Researcher agent: two named sides, each with three arguments."""
+
+    sides: list[DebateSide]
 
 
 def run_researcher(
     topic: str,
     on_chunk: Callable[[str], None] | None = None,
 ) -> ResearchOutput:
-    """Generate balanced pro/con arguments for a debate topic."""
+    """Generate two named debate positions with supporting arguments for a topic."""
     template = load_template("researcher")
     prompt = template.format(topic=topic)
 
     llm = make_llm()
     agent = Agent(
         role="Debate Researcher",
-        goal="Generate balanced pro and con arguments for the given debate topic.",
+        goal=(
+            "Identify the two opposing positions on the debate topic, give each a "
+            "descriptive name, and generate three supporting arguments per side."
+        ),
         backstory=(
             "You are an expert researcher with deep knowledge across many domains. "
             "You produce rigorous, balanced arguments without taking sides."
@@ -48,7 +57,10 @@ def run_researcher(
 
     task = Task(
         description=prompt,
-        expected_output="Exactly 3 pro and 3 con arguments with claim and reasoning.",
+        expected_output=(
+            "Two named debate sides, each with exactly 3 arguments "
+            "(claim and reasoning per argument)."
+        ),
         agent=agent,
         output_pydantic=ResearchOutput,
     )
@@ -65,8 +77,13 @@ def run_researcher(
 
 
 def _validate_counts(output: ResearchOutput) -> None:
-    for side, args in (("pro", output.pro), ("con", output.con)):
-        if len(args) != 3:
+    if len(output.sides) != 2:
+        raise ValueError(
+            f"Researcher returned {len(output.sides)} sides; expected exactly 2."
+        )
+    for debate_side in output.sides:
+        if len(debate_side.arguments) != 3:
             raise ValueError(
-                f"Researcher returned {len(args)} {side} arguments; expected exactly 3."
+                f"Researcher returned {len(debate_side.arguments)} arguments for side "
+                f"'{debate_side.side}'; expected exactly 3."
             )

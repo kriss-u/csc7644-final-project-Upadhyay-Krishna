@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 from app.agents.coach import run_coach
 from app.agents.evaluator import EvaluationOutput, run_evaluator
 from app.agents.opponent import run_opponent
-from app.agents.researcher import ResearchOutput, run_researcher
+from app.agents.researcher import DebateSide, ResearchOutput, run_researcher
 from app.agents.summarizer import run_summarizer
 
 
@@ -22,8 +22,24 @@ def _make_crew_mock(return_value: str):
 
 FAKE_RESEARCH_JSON = json.dumps(
     {
-        "pro": [{"claim": "UBI reduces poverty", "reasoning": "It provides a floor income."}],
-        "con": [{"claim": "UBI is expensive", "reasoning": "Funding it requires major tax increases."}],
+        "sides": [
+            {
+                "side": "UBI reduces poverty and inequality",
+                "arguments": [
+                    {"claim": "UBI provides a guaranteed income floor.", "reasoning": "It ensures no one falls below a minimum standard of living."},
+                    {"claim": "UBI reduces the stigma of welfare.", "reasoning": "Universal payments carry no means-test and no shame."},
+                    {"claim": "UBI enables workers to leave exploitative jobs.", "reasoning": "A safety net gives workers bargaining power."},
+                ],
+            },
+            {
+                "side": "UBI is fiscally unsustainable",
+                "arguments": [
+                    {"claim": "UBI is prohibitively expensive.", "reasoning": "Funding it requires major tax increases or cuts to other programs."},
+                    {"claim": "UBI may reduce labour supply.", "reasoning": "Guaranteed income could discourage some people from working."},
+                    {"claim": "UBI does not target those most in need.", "reasoning": "Giving equal payments to wealthy citizens wastes resources."},
+                ],
+            },
+        ]
     }
 )
 
@@ -44,10 +60,13 @@ def test_researcher_output_structure(mock_agent, mock_crew):
     mock_crew.return_value.kickoff.return_value = FAKE_RESEARCH_JSON
     result = run_researcher("Universal Basic Income")
     assert isinstance(result, ResearchOutput)
-    assert len(result.pro) >= 1
-    assert len(result.con) >= 1
-    assert result.pro[0].claim
-    assert result.pro[0].reasoning
+    assert len(result.sides) == 2
+    for debate_side in result.sides:
+        assert isinstance(debate_side, DebateSide)
+        assert debate_side.side
+        assert len(debate_side.arguments) == 3
+        assert debate_side.arguments[0].claim
+        assert debate_side.arguments[0].reasoning
 
 
 @patch("app.agents.coach.Crew")

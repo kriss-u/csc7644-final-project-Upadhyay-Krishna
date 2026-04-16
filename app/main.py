@@ -27,16 +27,12 @@ def _print_research(topic: str) -> None:
     output = run_researcher(topic, on_chunk=_stream)
     print("\n")
 
-    print("PRO arguments:")
-    for i, arg in enumerate(output.pro, 1):
-        print(f"  {i}. {arg.claim}")
-        print(f"     {arg.reasoning}")
-
-    print("\nCON arguments:")
-    for i, arg in enumerate(output.con, 1):
-        print(f"  {i}. {arg.claim}")
-        print(f"     {arg.reasoning}")
-    print()
+    for debate_side in output.sides:
+        print(f"{debate_side.side}:")
+        for i, arg in enumerate(debate_side.arguments, 1):
+            print(f"  {i}. {arg.claim}")
+            print(f"     {arg.reasoning}")
+        print()
 
 
 def _run_report(topic: str) -> None:
