@@ -17,6 +17,24 @@ from app.db.session import SessionLocal
 logger = logging.getLogger(__name__)
 
 _EXIT_COMMANDS = {"exit", "quit"}
+_POSITION_PREFIX = "The user is arguing the following position: "
+_OPPONENT_POSITION_PREFIX = "The opponent is arguing the following position: "
+
+
+def _extract_user_position(turns: list[Turn]) -> str:
+    """Return the user's chosen debate position from the session turns, or ''."""
+    for t in turns:
+        if t.role == "system" and t.content.startswith(_POSITION_PREFIX):
+            return t.content[len(_POSITION_PREFIX):]
+    return ""
+
+
+def _extract_opponent_position(turns: list[Turn]) -> str:
+    """Return the opponent's assigned debate position from the session turns, or ''."""
+    for t in turns:
+        if t.role == "system" and t.content.startswith(_OPPONENT_POSITION_PREFIX):
+            return t.content[len(_OPPONENT_POSITION_PREFIX):]
+    return ""
 
 
 class TurnResult(BaseModel):
@@ -136,9 +154,28 @@ def persist_position(session_id: uuid.UUID, chosen_position: str) -> None:
     logger.info("Persisted position for session %s.", session_id)
 
 
+def persist_opponent_position(session_id: uuid.UUID, opponent_position: str) -> None:
+    """Write the opponent's assigned debate position as a system turn in the history."""
+    content = f"The opponent is arguing the following position: {opponent_position}"
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="system",
+                content=content,
+                token_count=token_counter.count_tokens(content),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+    logger.info("Persisted opponent position for session %s.", session_id)
+
+
 def generate_opponent_opening(
     session_id: uuid.UUID,
     on_chunk: Callable[[str], None] | None = None,
+    plain_text: bool = False,
 ) -> str:
     """
     Generate and persist the opponent's opening argument for debates where the
@@ -149,10 +186,22 @@ def generate_opponent_opening(
         if session is None:
             raise ValueError(f"Session {session_id} not found.")
         topic = session.topic
+        turns = (
+            db.query(Turn)
+            .filter(Turn.session_id == session_id)
+            .order_by(Turn.created_at)
+            .all()
+        )
+        opponent_position = _extract_opponent_position(turns)
 
     if on_chunk:
         on_chunk("\nOpponent: ")
-    opening = run_opponent_opening(topic=topic, on_chunk=on_chunk)
+    opening = run_opponent_opening(
+        topic=topic,
+        opponent_position=opponent_position,
+        on_chunk=on_chunk,
+        plain_text=plain_text,
+    )
 
     with SessionLocal() as db:
         db.add(
@@ -175,6 +224,7 @@ def handle_turn(
     user_input: str,
     on_chunk: Callable[[str], None] | None = None,
     status_callback: Callable[[str], None] | None = None,
+    plain_text: bool = False,
 ) -> TurnResult:
     """
     Process one user turn through the full agent pipeline.
@@ -193,7 +243,7 @@ def handle_turn(
     """
     clean_input = validator.validate(user_input)
 
-    # Retrieve session to get topic
+    # Retrieve session to get topic and mode
     with SessionLocal() as db:
         session = db.get(Session, session_id)
         if session is None:
@@ -211,7 +261,10 @@ def handle_turn(
                 .all()
             )
         history_text = _format_history(all_turns)
-        evaluation = run_evaluator(history_text, on_chunk=on_chunk)
+        user_position = _extract_user_position(all_turns)
+        evaluation = run_evaluator(
+            history_text, user_position=user_position, on_chunk=on_chunk
+        )
 
         with SessionLocal() as db:
             eval_row = Evaluation(
@@ -249,6 +302,8 @@ def handle_turn(
     # Fetch active history for agents
     active_turns = token_counter.get_oldest_active_turns(session_id)
     history_text = _format_history(active_turns)
+    user_position = _extract_user_position(active_turns)
+    opponent_position = _extract_opponent_position(active_turns)
 
     opponent_output = ""
     coach_output = ""
@@ -257,7 +312,13 @@ def handle_turn(
         if on_chunk:
             on_chunk("\nOpponent: ")
         opponent_output = run_opponent(
-            topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
+            topic=topic,
+            user_input=clean_input,
+            history=history_text,
+            user_position=user_position,
+            opponent_position=opponent_position,
+            on_chunk=on_chunk,
+            plain_text=plain_text,
         )
         with SessionLocal() as db:
             db.add(
@@ -275,7 +336,12 @@ def handle_turn(
         if on_chunk:
             on_chunk("\nCoach: ")
         coach_output = run_coach(
-            topic=topic, user_input=clean_input, history=history_text, on_chunk=on_chunk
+            topic=topic,
+            user_input=clean_input,
+            history=history_text,
+            user_position=user_position,
+            on_chunk=on_chunk,
+            plain_text=plain_text,
         )
         with SessionLocal() as db:
             db.add(

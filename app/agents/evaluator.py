@@ -1,12 +1,11 @@
 """Evaluator agent: scores the user's overall debate performance."""
-import json
 import logging
 from collections.abc import Callable
 
-from crewai import Agent, Task
+from crewai import Agent, Crew, Task
 from pydantic import BaseModel
 
-from app.agents import make_llm, run_crew
+from app.agents import _ChunkListener, make_llm
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -22,11 +21,12 @@ class EvaluationOutput(BaseModel):
 
 def run_evaluator(
     history_text: str,
+    user_position: str = "",
     on_chunk: Callable[[str], None] | None = None,
 ) -> EvaluationOutput:
     """Score the user's overall debate performance across the full session."""
     template = load_template("evaluator")
-    prompt = template.format(history=history_text)
+    prompt = template.format(history=history_text, user_position=user_position)
 
     llm = make_llm()
     agent = Agent(
@@ -48,15 +48,12 @@ def run_evaluator(
             "evidence_quality, rebuttal_strength, and a summary string."
         ),
         agent=agent,
+        output_pydantic=EvaluationOutput,
     )
 
-    raw = run_crew(agent, task, on_chunk=on_chunk)
-
-    start = raw.find("{")
-    end = raw.rfind("}") + 1
-    if start == -1 or end == 0:
-        logger.error("Evaluator returned no JSON: %s", raw)
-        raise ValueError("Evaluator agent returned no parseable JSON output.")
-
-    data = json.loads(raw[start:end])
-    return EvaluationOutput.model_validate(data)
+    _listener = (
+        _ChunkListener(str(agent.id), on_chunk) if on_chunk else None
+    )  # noqa: F841
+    crew = Crew(agents=[agent], tasks=[task], verbose=False)
+    result = crew.kickoff()
+    return result.pydantic

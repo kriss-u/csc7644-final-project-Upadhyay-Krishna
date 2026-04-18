@@ -10,15 +10,27 @@ from app.prompts import load_template
 logger = logging.getLogger(__name__)
 
 
+_FMT_PLAIN = "Do NOT use markdown formatting (no bold, italics, headers, or LaTeX). Write in clear plain prose."
+_FMT_RICH = "You may use markdown formatting where appropriate."
+
+
 def run_coach(
     topic: str,
     user_input: str,
     history: str,
+    user_position: str = "",
     on_chunk: Callable[[str], None] | None = None,
+    plain_text: bool = False,
 ) -> str:
-    """Evaluate the user's argument and return plain-text coaching feedback."""
+    """Evaluate the user's argument and return coaching feedback."""
     template = load_template("coach")
-    prompt = template.format(topic=topic, user_input=user_input, history=history)
+    prompt = template.format(
+        topic=topic,
+        user_input=user_input,
+        history=history,
+        user_position=user_position,
+        format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
+    )
 
     llm = make_llm()
     agent = Agent(

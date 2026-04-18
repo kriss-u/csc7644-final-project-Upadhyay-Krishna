@@ -10,15 +10,29 @@ from app.prompts import load_template
 logger = logging.getLogger(__name__)
 
 
+_FMT_PLAIN = "Do NOT use markdown formatting (no bold, italics, headers, or LaTeX). Write in clear plain prose."
+_FMT_RICH = "You may use markdown formatting where appropriate."
+
+
 def run_opponent(
     topic: str,
     user_input: str,
     history: str,
+    user_position: str = "",
+    opponent_position: str = "",
     on_chunk: Callable[[str], None] | None = None,
+    plain_text: bool = False,
 ) -> str:
     """Generate the single strongest counterargument to the user's input."""
     template = load_template("opponent")
-    prompt = template.format(topic=topic, user_input=user_input, history=history)
+    prompt = template.format(
+        topic=topic,
+        user_input=user_input,
+        history=history,
+        user_position=user_position,
+        opponent_position=opponent_position,
+        format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
+    )
 
     llm = make_llm()
     agent = Agent(
@@ -44,17 +58,29 @@ def run_opponent(
 
 def run_opponent_opening(
     topic: str,
+    opponent_position: str = "",
     on_chunk: Callable[[str], None] | None = None,
+    plain_text: bool = False,
 ) -> str:
     """Generate an opening argument for the debate when the opponent goes first."""
+    fmt = _FMT_PLAIN if plain_text else _FMT_RICH
+    position_line = (
+        f"Your assigned position (you MUST argue this and never deviate): "
+        f"{opponent_position}\n\n"
+        if opponent_position
+        else ""
+    )
     prompt = (
         f"ROLE:\n"
         f"You are a skilled debate opponent opening the debate.\n\n"
+        f"POSITION LOCK:\n"
+        f"{position_line}"
         f"SCOPE CONSTRAINT:\n"
         f"Do NOT ask questions. Do NOT offer coaching or feedback. "
         f"Present a single, direct opening argument assertively.\n\n"
         f"EXPECTED OUTPUT FORMAT:\n"
-        f"Return a single paragraph of plain text. Be direct and assertive. "
+        f"{fmt}\n"
+        f"Return a single paragraph. Be direct and assertive. "
         f"Do not preface with phrases like 'I would argue' or 'One could say'.\n\n"
         f"Debate topic: {topic}\n"
     )

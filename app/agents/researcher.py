@@ -31,13 +31,21 @@ class ResearchOutput(BaseModel):
     sides: list[DebateSide]
 
 
+_FMT_PLAIN = "Do NOT use markdown formatting inside any JSON string values (no bold, italics, or LaTeX). Write reasoning in clear plain prose."
+_FMT_RICH = "You may use markdown formatting inside JSON string values where appropriate."
+
+
 def run_researcher(
     topic: str,
     on_chunk: Callable[[str], None] | None = None,
+    plain_text: bool = False,
 ) -> ResearchOutput:
     """Generate two named debate positions with supporting arguments for a topic."""
     template = load_template("researcher")
-    prompt = template.format(topic=topic)
+    prompt = template.format(
+        topic=topic,
+        format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
+    )
 
     llm = make_llm()
     agent = Agent(
