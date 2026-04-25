@@ -16,6 +16,11 @@ import uuid
 from collections.abc import Callable
 from typing import TypeVar
 
+try:
+    import readline  # noqa: F401 — activates GNU readline keybindings for input()
+except ImportError:
+    pass  # not available on Windows; basic terminal line-editing still works
+
 from app.agents.position import PositionPair, generate_positions
 from app.agents.researcher import ResearchOutput, run_researcher
 from app.core import colors as C
@@ -36,28 +41,40 @@ def _stream(text: str, color: str = "") -> None:
     sys.stdout.flush()
 
 
+_HINT = f"{C.INFO}  (Press Enter to send, or keep writing…){C.RESET}"
+_ERASE_HINT = "\033[2A\r\033[J"  # move up 2 lines, go to start, clear to end of screen
+
+
 def _read_argument() -> str:
     """
-    Read a potentially multi-line argument from stdin.
+    Read a potentially multi-line argument from stdin using input().
 
-    Lines accumulate until the user submits a blank line (bare Enter).
-    This handles pasted multi-line text naturally — each pasted newline
-    adds a line; the final blank Enter submits the whole block.
+    - Importing readline (above) activates GNU readline keybindings:
+      Ctrl+W / Option+Backspace to delete a word, arrow keys, Ctrl+A/E, etc.
+    - Blank lines before any content are ignored.
+    - After the first content line: print a send/continue hint immediately.
+    - Next blank line: erase the hint and submit.
+    - Typing more content after the hint: append the line and keep waiting.
 
     Raises EOFError / KeyboardInterrupt for Ctrl-D / Ctrl-C.
     """
     lines: list[str] = []
+    hint_visible = False
     while True:
-        raw = sys.stdin.readline()
-        if not raw:                          # Ctrl-D / EOF
-            raise EOFError
-        stripped = raw.rstrip("\n")
-        if stripped == "":                   # blank line = submit
-            if lines:
-                break
-            # blank line with nothing yet = ignore (don't submit empty)
-        else:
-            lines.append(stripped)
+        line = input()                       # EOFError on Ctrl-D, KeyboardInterrupt on Ctrl-C
+        if line == "":
+            if not lines:
+                continue                     # nothing typed yet — ignore
+            # Blank line after content → erase hint and submit
+            if hint_visible and sys.stdout.isatty():
+                sys.stdout.write(_ERASE_HINT)
+                sys.stdout.flush()
+            break
+        lines.append(line)
+        if not hint_visible:
+            hint_visible = True
+            sys.stdout.write(_HINT + "\n")
+            sys.stdout.flush()
     return "\n".join(lines)
 
 
@@ -74,7 +91,7 @@ def _with_spinner(fn: Callable[[], _T], message: str = "Thinking…") -> _T:
                 break
             sys.stdout.write(
                 f"\r{C.SPINNER}{C.BOLD}{frame}{C.RESET} "
-                f"{C.DIM}{message}{C.RESET}"
+                f"{C.INFO}{message}{C.RESET}"
             )
             sys.stdout.flush()
             time.sleep(0.08)
@@ -108,7 +125,7 @@ def _make_spinner_stream(role_color: str = C.COACH) -> Callable[[str], None]:
                 break
             sys.stdout.write(
                 f"\r{C.SPINNER}{C.BOLD}{frame}{C.RESET} "
-                f"{C.DIM}Waiting for response…{C.RESET}"
+                f"{C.INFO}Waiting for response…{C.RESET}"
             )
             sys.stdout.flush()
             time.sleep(0.08)
@@ -161,7 +178,7 @@ def _stream_research(topic: str) -> ResearchOutput:
                 break
             sys.stdout.write(
                 f"\r{C.SPINNER}{C.BOLD}{frame}{C.RESET} "
-                f"{C.DIM}Researching topic…{C.RESET}"
+                f"{C.INFO}Researching topic…{C.RESET}"
             )
             sys.stdout.flush()
             time.sleep(0.08)
@@ -172,7 +189,7 @@ def _stream_research(topic: str) -> ResearchOutput:
             _stop.set()
             t.join()
             sys.stdout.write(_SPINNER_CLEAR)
-            sys.stdout.write(C.DIM)
+            sys.stdout.write(C.EVAL_STREAM)
             sys.stdout.flush()
         sys.stdout.write(text)
         sys.stdout.flush()
@@ -227,7 +244,7 @@ def _ask_choice(prompt: str, choices: dict[str, str]) -> str:
     for i, key in enumerate(keys, 1):
         print(f"  {C.MENU_NUMBER}{i}.{C.RESET} {choices[key]}")
     while True:
-        raw = input(f"{C.DIM}Enter choice:{C.RESET} ").strip()
+        raw = input(f"{C.INFO}Enter choice:{C.RESET} ").strip()
         if raw in keys:
             return raw
         if raw.isdigit() and 1 <= int(raw) <= len(keys):
