@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 from collections.abc import Callable
@@ -19,13 +20,73 @@ logger = logging.getLogger(__name__)
 _EXIT_COMMANDS = {"exit", "quit"}
 _POSITION_PREFIX = "The user is arguing the following position: "
 _OPPONENT_POSITION_PREFIX = "The opponent is arguing the following position: "
+_SESSION_META_ROLE = "session_meta"
+
+
+def persist_debate_meta(
+    session_id: uuid.UUID,
+    chosen_side: str,
+    for_statement: str,
+    against_statement: str,
+    starter: str,
+) -> None:
+    """Store the info needed to resume a debate after a page reload."""
+    content = json.dumps({
+        "chosen_side": chosen_side,
+        "for_statement": for_statement,
+        "against_statement": against_statement,
+        "starter": starter,
+    })
+    with SessionLocal() as db:
+        db.add(Turn(
+            session_id=session_id,
+            role=_SESSION_META_ROLE,
+            content=content,
+            token_count=0,
+            is_archived=False,
+            created_at=datetime.utcnow(),
+        ))
+        db.commit()
+    logger.info("Persisted debate meta for session %s.", session_id)
+
+
+def load_debate_meta(session_id: uuid.UUID) -> dict | None:
+    """Return the stored debate metadata dict, or None if not present."""
+    with SessionLocal() as db:
+        row = (
+            db.query(Turn)
+            .filter(Turn.session_id == session_id, Turn.role == _SESSION_META_ROLE)
+            .order_by(Turn.created_at.desc())
+            .first()
+        )
+    return json.loads(row.content) if row else None
+
+
+def load_conversation_turns(session_id: uuid.UUID) -> list[dict]:
+    """Return display-ready turns for resuming or replaying a session.
+
+    Includes non-archived user/coach/opponent turns and summarizer turns
+    (which represent archived content), ordered chronologically.
+    """
+    with SessionLocal() as db:
+        turns = (
+            db.query(Turn)
+            .filter(
+                Turn.session_id == session_id,
+                Turn.role.in_(["user", "coach", "opponent", "summarizer"]),
+                ~Turn.is_archived,
+            )
+            .order_by(Turn.created_at)
+            .all()
+        )
+        return [{"role": t.role, "content": t.content} for t in turns]
 
 
 def _extract_user_position(turns: list[Turn]) -> str:
     """Return the user's chosen debate position from the session turns, or ''."""
     for t in turns:
         if t.role == "system" and t.content.startswith(_POSITION_PREFIX):
-            return t.content[len(_POSITION_PREFIX):]
+            return t.content[len(_POSITION_PREFIX) :]
     return ""
 
 
@@ -33,7 +94,7 @@ def _extract_opponent_position(turns: list[Turn]) -> str:
     """Return the opponent's assigned debate position from the session turns, or ''."""
     for t in turns:
         if t.role == "system" and t.content.startswith(_OPPONENT_POSITION_PREFIX):
-            return t.content[len(_OPPONENT_POSITION_PREFIX):]
+            return t.content[len(_OPPONENT_POSITION_PREFIX) :]
     return ""
 
 
@@ -49,6 +110,41 @@ def _format_history(turns: list[Turn]) -> str:
     for t in turns:
         lines.append(f"[{t.role.upper()}]: {t.content}")
     return "\n".join(lines)
+
+
+# Token budget for the history passed to the evaluator.
+# The evaluator prompt template itself is ~280 tokens; keep 3600 for history
+# so the total stays safely under the 4096-token Ollama context window.
+_EVAL_HISTORY_TOKEN_BUDGET = 3600
+
+
+def _build_evaluator_history(all_turns: list[Turn]) -> str:
+    """Return a token-budgeted history string for the evaluator.
+
+    Prefers existing summarizer turns (already compressed by _compress_if_needed)
+    plus the most recent non-archived user/opponent turns.  Falls back to the
+    full raw history when it fits within the budget.
+    """
+    full = _format_history(
+        [t for t in all_turns if t.role in ("user", "opponent", "summarizer")]
+    )
+    if token_counter.count_tokens(full) <= _EVAL_HISTORY_TOKEN_BUDGET:
+        return full
+
+    # Use summaries of archived turns + whatever is still live.
+    summarizer_turns = [t for t in all_turns if t.role == "summarizer"]
+    recent_turns = [
+        t for t in all_turns
+        if not t.is_archived and t.role in ("user", "opponent")
+    ]
+    compact = _format_history(summarizer_turns + recent_turns)
+    if token_counter.count_tokens(compact) <= _EVAL_HISTORY_TOKEN_BUDGET:
+        return compact
+
+    # Last resort: summarize everything in one shot and use that.
+    return run_summarizer(_format_history(
+        [t for t in all_turns if t.role in ("user", "opponent")]
+    ))
 
 
 def _compress_if_needed(session_id: uuid.UUID) -> None:
@@ -80,6 +176,16 @@ def _compress_if_needed(session_id: uuid.UUID) -> None:
                 turn_in_db.is_archived = True
 
         db.commit()
+
+
+def update_session_mode(session_id: uuid.UUID, mode: str) -> None:
+    """Update the session's debate sub-mode ('coach' or 'opponent') after setup."""
+    with SessionLocal() as db:
+        session = db.get(Session, session_id)
+        if session is not None:
+            session.mode = mode
+            db.commit()
+    logger.info("Updated session %s mode to %r", session_id, mode)
 
 
 def get_or_create_session(
@@ -260,7 +366,7 @@ def handle_turn(
                 .order_by(Turn.created_at)
                 .all()
             )
-        history_text = _format_history(all_turns)
+        history_text = _build_evaluator_history(all_turns)
         user_position = _extract_user_position(all_turns)
         evaluation = run_evaluator(
             history_text, user_position=user_position, on_chunk=on_chunk

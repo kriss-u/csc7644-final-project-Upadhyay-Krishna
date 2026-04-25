@@ -12,3 +12,4 @@ pytest           # Test runner
 pytest-asyncio   # Async test support for FastAPI routes
 tiktoken         # Token counting for history compression trigger
 json-repair      # Fixes malformed JSON from small LLMs (missing commas, unclosed strings, etc.)
+streamlit        # Web UI

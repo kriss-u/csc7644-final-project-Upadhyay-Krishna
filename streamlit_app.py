@@ -1,0 +1,1134 @@
+"""Streamlit web UI for Debate Coach — all modes supported."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import uuid
+from collections.abc import Generator
+from typing import Any
+
+import streamlit as st
+
+from app.agents.position import PositionPair, generate_positions
+from app.db.models import Evaluation as DBEvaluation
+from app.db.models import Session as DBSession
+from app.db.models import Turn as DBTurn
+from app.db.session import SessionLocal
+from app.agents.researcher import ResearchOutput, run_researcher
+from app.core import orchestrator
+from app.core.validator import ValidationError
+
+# ── Page config ────────────────────────────────────────────────────────────────
+
+st.set_page_config(
+    page_title="Debate Coach",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+st.markdown(
+    """
+    <style>
+    :root {
+        --chat-composer-offset: 4.7rem;
+    }
+
+    .main .block-container {
+        padding-bottom: 8.5rem;
+    }
+
+    /* ── Position cards ── */
+    .position-card {
+        border: 2px solid;
+        border-radius: 10px;
+        padding: 1.2rem 1.5rem;
+        margin-bottom: 0.75rem;
+        min-height: 100px;
+    }
+    .for-card     { border-color: #4CAF50; background: rgba(76,175,80,0.07); }
+    .against-card { border-color: #ef5350; background: rgba(239,83,80,0.07); }
+
+    /* ── Debate info banner ── */
+    .debate-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem 0.8rem;
+        padding: 0.5rem 0.85rem;
+        border-radius: 8px;
+        border: 1px solid rgba(120,130,210,0.2);
+        background: rgba(80,100,200,0.04);
+        font-size: 0.9rem;
+    }
+    .banner-topic { font-weight: 600; }
+    .banner-side-for {
+        color: #4CAF50; font-weight: 600;
+        background: rgba(76,175,80,0.1);
+        padding: 1px 9px; border-radius: 10px;
+        border: 1px solid rgba(76,175,80,0.3);
+        font-size: 0.78rem; white-space: nowrap;
+    }
+    .banner-side-against {
+        color: #ef5350; font-weight: 600;
+        background: rgba(239,83,80,0.1);
+        padding: 1px 9px; border-radius: 10px;
+        border: 1px solid rgba(239,83,80,0.3);
+        font-size: 0.78rem; white-space: nowrap;
+    }
+    .banner-mode { opacity: 0.6; font-size: 0.81rem; }
+
+    /* ── Sticky chat composer and shortcut row ── */
+    [data-testid="stChatInput"] {
+        position: sticky;
+        bottom: 0;
+        z-index: 90;
+        padding-top: 0.35rem;
+        background: linear-gradient(
+            180deg,
+            rgba(255, 255, 255, 0) 0%,
+            rgba(255, 255, 255, 0.95) 42%,
+            rgba(255, 255, 255, 1) 100%
+        );
+    }
+
+    .chat-shortcuts {
+        position: sticky;
+        bottom: var(--chat-composer-offset);
+        z-index: 85;
+        margin-top: 0.75rem;
+        margin-bottom: 0.35rem;
+        padding: 0.55rem 0.7rem;
+        border-radius: 10px;
+        border: 1px solid rgba(120, 130, 210, 0.22);
+        background: rgba(80, 100, 200, 0.06);
+    }
+
+    .chat-shortcuts-label {
+        font-size: 0.78rem;
+        opacity: 0.7;
+        margin-bottom: 0.4rem;
+    }
+
+    /* ── Sidebar session list — flat text style ── */
+    section[data-testid="stSidebar"] [data-testid="baseButton-secondary"],
+    section[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] {
+        text-align: left !important;
+        background: transparent !important;
+        border: none !important;
+        border-bottom: 1px solid rgba(150,150,150,0.12) !important;
+        border-radius: 0 !important;
+        padding: 0.45rem 0.3rem !important;
+        color: inherit !important;
+        white-space: pre-line !important;
+        line-height: 1.5 !important;
+        font-weight: normal !important;
+        box-shadow: none !important;
+        font-size: 0.88rem !important;
+        width: 100% !important;
+    }
+    section[data-testid="stSidebar"] [data-testid="baseButton-secondary"]:hover,
+    section[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"]:hover {
+        background: rgba(150,150,150,0.07) !important;
+    }
+
+    /* ── Avatar: prevent squishing ── */
+    [data-testid="stChatMessageAvatarAssistant"] {
+        min-width: 2.5rem !important;
+        width: 2.5rem !important;
+        height: 2.5rem !important;
+        font-size: 1.35rem !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        overflow: visible !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ── Session-state defaults ─────────────────────────────────────────────────────
+
+_DEFAULTS: dict[str, Any] = {
+    "stage": "setup",
+    "topic": "",
+    "mode": "conversational",
+    "sub_mode": "coach",
+    "starter": "user",
+    "session_id": None,
+    "position_pair": None,
+    "chosen_position": None,
+    "messages": [],
+    "evaluation": None,
+    "research": None,
+    "opponent_opened": False,
+    "view_session_id": None,
+    "research_raw": None,
+}
+
+for _k, _v in _DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
+
+
+def _reset() -> None:
+    for k, v in _DEFAULTS.items():
+        st.session_state[k] = v
+
+
+# ── Think-block stripper ───────────────────────────────────────────────────────
+
+
+class _ThinkStripper:
+    """Removes <think>…</think> blocks from streamed text chunks."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, text: str) -> str:
+        output: list[str] = []
+        remaining = self._buf + text
+        self._buf = ""
+        while remaining:
+            tag = self._CLOSE if self._in_think else self._OPEN
+            idx = remaining.find(tag)
+            if idx == -1:
+                partial = self._partial(remaining, tag)
+                if partial:
+                    if not self._in_think:
+                        output.append(remaining[: -len(partial)])
+                    self._buf = partial
+                else:
+                    if not self._in_think:
+                        output.append(remaining)
+                remaining = ""
+            else:
+                if not self._in_think:
+                    output.append(remaining[:idx])
+                self._in_think = not self._in_think
+                remaining = remaining[idx + len(tag) :]
+        return "".join(output)
+
+    @staticmethod
+    def _partial(text: str, tag: str) -> str:
+        for n in range(min(len(tag) - 1, len(text)), 0, -1):
+            if text.endswith(tag[:n]):
+                return tag[:n]
+        return ""
+
+
+# ── Streaming helper ───────────────────────────────────────────────────────────
+
+
+def _stream_gen(
+    fn,
+    *args,
+    result_box: dict,
+    skip_label: bool = True,
+    **kwargs,
+) -> Generator[str, None, None]:
+    """Run fn in a background thread and stream its on_chunk output.
+    Strips <think> blocks and skips the first role-label chunk."""
+    q: queue.Queue[str | None] = queue.Queue()
+    stripper = _ThinkStripper()
+
+    def _on_chunk(text: str) -> None:
+        q.put(text)
+
+    def _run() -> None:
+        try:
+            val = fn(*args, on_chunk=_on_chunk, plain_text=True, **kwargs)
+            result_box["ok"] = val
+        except Exception as exc:
+            result_box["err"] = exc
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+    first = True
+    while True:
+        chunk = q.get()
+        if chunk is None:
+            break
+        if first and skip_label:
+            first = False
+            continue
+        first = False
+        cleaned = stripper.feed(chunk)
+        if cleaned:
+            yield cleaned
+
+
+# ── Stage: setup ──────────────────────────────────────────────────────────────
+
+
+def render_setup() -> None:
+    st.title("Debate Coach")
+    st.write("Practice your argumentation and debate skills with AI.")
+
+    topic = st.text_input(
+        "Debate Topic",
+        placeholder="e.g. Universal Basic Income should be implemented",
+    )
+
+    mode = st.radio(
+        "Session Mode",
+        ["Conversational", "Research Report"],
+        captions=[
+            "Practice live debate with AI feedback",
+            "Generate structured arguments for both sides",
+        ],
+    )
+
+    sub_mode_val = "coach"
+    starter_val = "user"
+    if mode == "Conversational":
+        sub_mode_choice = st.radio(
+            "Practice Style",
+            ["Coach", "Opponent"],
+            captions=[
+                "Present your argument and receive detailed feedback",
+                "Debate in real-time against the AI",
+            ],
+        )
+        sub_mode_val = sub_mode_choice.lower()
+
+        if sub_mode_choice == "Opponent":
+            starter_choice = st.radio(
+                "Who opens the debate?",
+                ["I will present first", "AI Opponent opens"],
+            )
+            starter_val = "llm" if starter_choice == "AI Opponent opens" else "user"
+
+    if st.button("Start Session", type="primary"):
+        if not topic.strip():
+            st.error("Please enter a debate topic.")
+            return
+
+        st.session_state.topic = topic.strip()
+        st.session_state.mode = (
+            "report" if mode == "Research Report" else "conversational"
+        )
+        st.session_state.sub_mode = sub_mode_val
+        st.session_state.starter = starter_val
+
+        if st.session_state.mode == "report":
+            sid = orchestrator.get_or_create_session(
+                session_id=str(uuid.uuid4()),
+                topic=st.session_state.topic,
+                mode="report",
+            )
+            st.session_state.session_id = sid
+            st.session_state.stage = "research"
+        else:
+            st.session_state.stage = "position_select"
+
+        st.rerun()
+
+
+# ── Stage: position_select ────────────────────────────────────────────────────
+
+
+def render_position_select() -> None:
+    topic = st.session_state.topic
+
+    with st.sidebar:
+        if st.button("← Back to setup", use_container_width=True):
+            _reset()
+            st.rerun()
+
+    st.title("Choose Your Position")
+    st.markdown(f"**Topic:** {topic}")
+    st.markdown("---")
+
+    if st.session_state.position_pair is None:
+        with st.spinner("Generating positions…"):
+            try:
+                pair = generate_positions(topic)
+            except Exception as exc:
+                st.error(f"Failed to generate positions: {exc}")
+                return
+        st.session_state.position_pair = pair
+        st.rerun()
+
+    pair: PositionPair = st.session_state.position_pair
+
+    col_for, col_against = st.columns(2, gap="large")
+
+    with col_for:
+        st.markdown(
+            f'<div class="position-card for-card">'
+            f'<h3 style="color:#4CAF50">FOR</h3>'
+            f"<p>{pair.for_statement}</p>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        if st.button(
+            "Argue FOR →", key="btn_for", type="primary", use_container_width=True
+        ):
+            _start_debate("for", pair)
+
+    with col_against:
+        st.markdown(
+            f'<div class="position-card against-card">'
+            f'<h3 style="color:#ef5350">AGAINST</h3>'
+            f"<p>{pair.against_statement}</p>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("Argue AGAINST →", key="btn_against", use_container_width=True):
+            _start_debate("against", pair)
+
+
+def _start_debate(chosen: str, pair: PositionPair) -> None:
+    sub_mode = st.session_state.sub_mode
+    topic = st.session_state.topic
+    starter = st.session_state.starter
+
+    sid = orchestrator.get_or_create_session(
+        session_id=str(uuid.uuid4()),
+        topic=topic,
+        mode=sub_mode,
+    )
+    st.session_state.session_id = sid
+    st.session_state.chosen_position = chosen
+
+    position_text = pair.for_statement if chosen == "for" else pair.against_statement
+    opp_text = pair.against_statement if chosen == "for" else pair.for_statement
+    orchestrator.persist_position(sid, position_text)
+    orchestrator.persist_opponent_position(sid, opp_text)
+    orchestrator.persist_debate_meta(
+        sid,
+        chosen_side=chosen,
+        for_statement=pair.for_statement,
+        against_statement=pair.against_statement,
+        starter=starter,
+    )
+
+    st.session_state.stage = "debate"
+    st.rerun()
+
+
+# ── Stage: debate ─────────────────────────────────────────────────────────────
+
+
+def _render_debate_banner(
+    topic: str,
+    chosen: str,
+    sub_mode: str,
+    position_text: str,
+    opp_text: str,
+) -> None:
+    """Render compact debate information in a top banner."""
+    side_label = "FOR" if chosen == "for" else "AGAINST"
+    side_class = "banner-side-for" if chosen == "for" else "banner-side-against"
+    mode_label = "Opponent" if sub_mode == "opponent" else "Coach"
+
+    st.markdown(
+        f'<div class="debate-banner">'
+        f'<span class="banner-topic">{topic}</span>'
+        f'<span class="{side_class}">{side_label}</span>'
+        f'<span class="banner-mode">{mode_label} Mode</span>'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    with st.expander("Position details", expanded=False):
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Your position:**")
+            st.caption(position_text)
+        with c2:
+            st.markdown("**AI's position:**")
+            st.caption(opp_text)
+
+
+def _render_session_sidebar_meta(
+    topic: str,
+    mode: str,
+    chosen: str | None = None,
+) -> None:
+    mode_label = (
+        "Opponent"
+        if mode == "opponent"
+        else ("Coach" if mode == "coach" else mode.capitalize())
+    )
+    with st.sidebar:
+        st.markdown("### Session")
+        st.caption(topic)
+        st.caption(f"Mode: {mode_label}")
+        if chosen in ("for", "against"):
+            st.caption(f"Side: {chosen.upper()}")
+        st.markdown("---")
+
+
+def _render_chat_shortcuts(show_continue: bool = False) -> tuple[bool, bool]:
+    st.markdown('<div class="chat-shortcuts">', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="chat-shortcuts-label">Session shortcuts</div>',
+        unsafe_allow_html=True,
+    )
+    continue_clicked = False
+    if show_continue:
+        col_continue, col_eval = st.columns(2)
+        with col_continue:
+            continue_clicked = st.button(
+                "Continue Debate",
+                use_container_width=True,
+                key="shortcut_continue",
+            )
+    else:
+        col_eval = st.columns(1)[0]
+    with col_eval:
+        evaluate_clicked = st.button(
+            "Evaluate Session",
+            type="primary",
+            use_container_width=True,
+            key="shortcut_evaluate",
+        )
+    st.markdown("</div>", unsafe_allow_html=True)
+    return continue_clicked, evaluate_clicked
+
+
+def _render_message(msg: dict, idx: int, last_user_idx: int) -> None:
+    """Render one message from history with copy / retry actions."""
+    role = msg["role"]
+    content = msg["content"]
+
+    if role == "summarizer":
+        with st.expander("📄 Older context was compressed", expanded=False):
+            st.caption(content)
+        return
+
+    if role == "user":
+        with st.chat_message("user"):
+            st.markdown("**You**")
+            st.write(content)
+        is_last = idx == last_user_idx
+        if is_last:
+            c_copy, c_retry, _ = st.columns([1, 1, 8])
+        else:
+            c_copy, _ = st.columns([1, 9])
+        with c_copy:
+            with st.popover("📋", help="Copy message"):
+                st.code(content, language=None)
+        if is_last:
+            with c_retry:
+                if st.button("↩", key=f"retry_{idx}", help="Retry this message"):
+                    st.session_state.messages = st.session_state.messages[:idx]
+                    st.session_state["_retry_msg"] = content
+                    st.rerun()
+    else:
+        avatar = "🤖" if role == "opponent" else "🎓"
+        label = role.capitalize()
+        with st.chat_message("assistant", avatar=avatar):
+            st.markdown(f"**{label}**")
+            st.write(content)
+        c_copy, _ = st.columns([1, 9])
+        with c_copy:
+            with st.popover("📋", help="Copy message"):
+                st.code(content, language=None)
+
+
+def render_debate() -> None:
+    topic = st.session_state.topic
+    sub_mode = st.session_state.sub_mode
+    session_id = st.session_state.session_id
+    pair: PositionPair = st.session_state.position_pair
+    chosen = st.session_state.chosen_position
+
+    position_text = pair.for_statement if chosen == "for" else pair.against_statement
+    opp_text = pair.against_statement if chosen == "for" else pair.for_statement
+
+    # ── Sidebar metadata and top banner ──
+    _render_session_sidebar_meta(topic, sub_mode, chosen)
+    _render_debate_banner(topic, chosen, sub_mode, position_text, opp_text)
+    st.markdown("---")
+
+    # ── LLM opening (opponent mode, llm starts) ──
+    if (
+        sub_mode == "opponent"
+        and st.session_state.starter == "llm"
+        and not st.session_state.opponent_opened
+    ):
+        st.session_state.opponent_opened = True
+        rb: dict = {}
+        with st.chat_message("assistant", avatar="🤖"):
+            st.markdown("**Opponent**")
+            _thinking_ph = st.empty()
+            _thinking_ph.markdown("_Thinking…_")
+            full_opening = st.write_stream(
+                _stream_gen(
+                    orchestrator.generate_opponent_opening,
+                    session_id,
+                    result_box=rb,
+                    skip_label=True,
+                )
+            )
+            _thinking_ph.empty()
+        opening_text = str(rb.get("ok") or full_opening or "").strip()
+        st.session_state.messages.append({"role": "opponent", "content": opening_text})
+        if "err" in rb:
+            st.error(str(rb["err"]))
+        st.rerun()
+        return
+
+    # ── Message history ──
+    msgs = st.session_state.messages
+    last_user_idx = next(
+        (i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), -1
+    )
+    for i, msg in enumerate(msgs):
+        _render_message(msg, i, last_user_idx)
+
+    # ── Handle retry or fresh input ──
+    retry_input: str | None = st.session_state.get("_retry_msg")
+    if retry_input:
+        del st.session_state["_retry_msg"]
+        user_input: str | None = retry_input
+    else:
+        _, evaluate_clicked = _render_chat_shortcuts(show_continue=False)
+        if evaluate_clicked:
+            _run_evaluation(session_id)
+            return
+        user_input = st.chat_input(
+            "Your argument… (type 'exit' to end and get evaluated)"
+        )
+
+    if not user_input:
+        return
+
+    if user_input.lower().strip() in ("exit", "quit"):
+        _run_evaluation(session_id)
+        return
+
+    # ── Display new user message ──
+    with st.chat_message("user"):
+        st.markdown("**You**")
+        st.write(user_input)
+    st.session_state.messages.append({"role": "user", "content": user_input})
+
+    # ── Stream agent response ──
+    agent_role = "opponent" if sub_mode == "opponent" else "coach"
+    avatar = "🤖" if sub_mode == "opponent" else "🎓"
+    label = agent_role.capitalize()
+
+    rb2: dict = {}
+    with st.chat_message("assistant", avatar=avatar):
+        st.markdown(f"**{label}**")
+        _thinking_ph2 = st.empty()
+        _thinking_ph2.markdown("_Thinking…_")
+        try:
+            full_response = st.write_stream(
+                _stream_gen(
+                    orchestrator.handle_turn,
+                    session_id,
+                    user_input,
+                    result_box=rb2,
+                    skip_label=True,
+                )
+            )
+        except ValidationError as exc:
+            _thinking_ph2.empty()
+            st.error(str(exc))
+            return
+        _thinking_ph2.empty()
+
+    if "err" in rb2:
+        st.error(str(rb2["err"]))
+        return
+
+    # Prefer the authoritative return value over streamed concatenation
+    turn_result = rb2.get("ok")
+    if turn_result is not None:
+        agent_content = (
+            turn_result.opponent if sub_mode == "opponent" else turn_result.coach
+        )
+    else:
+        agent_content = str(full_response or "").strip()
+
+    st.session_state.messages.append({"role": agent_role, "content": agent_content})
+
+    if turn_result is not None and turn_result.evaluation is not None:
+        st.session_state.evaluation = turn_result.evaluation
+        st.session_state.stage = "evaluation"
+        st.rerun()
+
+
+def _run_evaluation(session_id: uuid.UUID) -> None:
+    with st.spinner("Evaluating your session…"):
+        try:
+            result = orchestrator.handle_turn(
+                session_id=session_id,
+                user_input="exit",
+                on_chunk=None,
+                plain_text=True,
+            )
+        except Exception as exc:
+            st.error(f"Evaluation failed: {exc}")
+            return
+    if result.evaluation is not None:
+        st.session_state.evaluation = result.evaluation
+        st.session_state.stage = "evaluation"
+        st.rerun()
+
+
+# ── Stage: research ───────────────────────────────────────────────────────────
+
+
+def render_research() -> None:
+    topic = st.session_state.topic
+    session_id = st.session_state.session_id
+
+    st.title("Research Report")
+    st.markdown(f"**Topic:** {topic}")
+    st.markdown("---")
+
+    if st.session_state.research is None:
+        chunk_q: queue.Queue[str | None] = queue.Queue()
+        rb: dict = {}
+
+        def _on_chunk(text: str) -> None:
+            chunk_q.put(text)
+
+        def _run() -> None:
+            try:
+                output = run_researcher(topic, on_chunk=_on_chunk, plain_text=True)
+                rb["ok"] = output
+            except Exception as exc:
+                rb["err"] = exc
+            finally:
+                chunk_q.put(None)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+        def _chunk_gen():
+            while True:
+                item = chunk_q.get()
+                if item is None:
+                    return
+                yield item
+
+        with st.expander("Analyzing topic…", expanded=True):
+            raw_text = st.write_stream(_chunk_gen())
+
+        if "err" in rb:
+            st.error(str(rb["err"]))
+            return
+
+        output: ResearchOutput = rb["ok"]
+        orchestrator.persist_research(session_id, output)
+        st.session_state.research = output
+        st.session_state.research_raw = raw_text if isinstance(raw_text, str) else ""
+        st.rerun()
+
+    if st.session_state.research_raw:
+        with st.expander("Raw analysis", expanded=False):
+            st.write(st.session_state.research_raw)
+
+    output: ResearchOutput = st.session_state.research
+    side_colors = ["#4CAF50", "#ef5350"]
+    cols = st.columns(2, gap="large")
+
+    for idx, (side, col) in enumerate(zip(output.sides, cols)):
+        color = side_colors[idx % 2]
+        with col:
+            st.markdown(
+                f'<h3 style="color:{color}">{side.side}</h3>',
+                unsafe_allow_html=True,
+            )
+            for i, arg in enumerate(side.arguments, 1):
+                with st.expander(f"{i}. {arg.claim}", expanded=True):
+                    st.write(arg.reasoning)
+
+
+# ── Stage: evaluation ─────────────────────────────────────────────────────────
+
+
+def render_evaluation() -> None:
+    ev = st.session_state.evaluation
+
+    st.title("Session Evaluation")
+    st.markdown("---")
+
+    if ev is None:
+        st.error("No evaluation data available.")
+        return
+
+    scores = [
+        ("Clarity", ev.clarity),
+        ("Logical Consistency", ev.logical_consistency),
+        ("Evidence Quality", ev.evidence_quality),
+        ("Rebuttal Strength", ev.rebuttal_strength),
+    ]
+
+    cols = st.columns(4)
+    for col, (name, score) in zip(cols, scores):
+        pct = score / 5.0
+        bar_color = "#4CAF50" if pct >= 0.8 else ("#F5A623" if pct >= 0.5 else "#888")
+        with col:
+            st.metric(label=name, value=f"{score} / 5")
+            filled = "█" * score
+            empty = "░" * (5 - score)
+            st.markdown(
+                f'<span style="color:{bar_color};font-size:1.5rem">{filled}</span>'
+                f'<span style="color:#555;font-size:1.5rem">{empty}</span>',
+                unsafe_allow_html=True,
+            )
+
+    st.markdown("---")
+    st.subheader("Summary")
+    st.write(ev.summary)
+
+    st.markdown("---")
+    if st.button("Start New Session", type="primary"):
+        _reset()
+        st.rerun()
+
+
+# ── Stage: view_session ───────────────────────────────────────────────────────
+
+
+def render_view_session() -> None:
+    session_id = st.session_state.view_session_id
+    if session_id is None:
+        st.session_state.stage = "setup"
+        st.rerun()
+        return
+
+    try:
+        with SessionLocal() as db:
+            sess = db.get(DBSession, session_id)
+            if sess is None:
+                st.error("Session not found.")
+                return
+
+            topic = sess.topic
+            mode = sess.mode
+            created_at = sess.created_at
+
+            turns = (
+                db.query(DBTurn)
+                .filter(
+                    DBTurn.session_id == session_id,
+                    DBTurn.role.in_(
+                        ["user", "coach", "opponent", "researcher", "summarizer"]
+                    ),
+                )
+                .order_by(DBTurn.created_at)
+                .all()
+            )
+            turns_data = [(t.role, t.content) for t in turns]
+
+            ev = (
+                db.query(DBEvaluation)
+                .filter(DBEvaluation.session_id == session_id)
+                .first()
+            )
+            eval_data = (
+                {
+                    "clarity": ev.clarity,
+                    "logical_consistency": ev.logical_consistency,
+                    "evidence_quality": ev.evidence_quality,
+                    "rebuttal_strength": ev.rebuttal_strength,
+                    "summary": ev.summary,
+                }
+                if ev
+                else None
+            )
+    except Exception as exc:
+        st.error(f"Failed to load session: {exc}")
+        return
+
+    _mode_labels = {"coach": "Coach", "opponent": "Opponent", "report": "Research"}
+    mode_label = _mode_labels.get(mode, mode.capitalize())
+    date_str = created_at.strftime("%B %d, %Y") if created_at else ""
+
+    _render_session_sidebar_meta(topic, mode)
+
+    st.title(topic)
+    st.caption(f"{mode_label} · {date_str}")
+
+    st.markdown("---")
+
+    if mode == "report":
+        researcher_content = next((c for r, c in turns_data if r == "researcher"), None)
+        if researcher_content:
+            try:
+                output = ResearchOutput.model_validate_json(researcher_content)
+                side_colors = ["#4CAF50", "#ef5350"]
+                cols = st.columns(2, gap="large")
+                for idx, (side, col) in enumerate(zip(output.sides, cols)):
+                    color = side_colors[idx % 2]
+                    with col:
+                        st.markdown(
+                            f'<h3 style="color:{color}">{side.side}</h3>',
+                            unsafe_allow_html=True,
+                        )
+                        for i, arg in enumerate(side.arguments, 1):
+                            with st.expander(f"{i}. {arg.claim}", expanded=True):
+                                st.write(arg.reasoning)
+            except Exception:
+                st.write(researcher_content)
+        else:
+            st.info("No research content found for this session.")
+    else:
+        for role, content in turns_data:
+            if role == "summarizer":
+                with st.expander("📄 Older context was compressed", expanded=False):
+                    st.caption(content)
+            elif role == "user":
+                with st.chat_message("user"):
+                    st.markdown("**You**")
+                    st.write(content)
+            else:
+                avatar = "🤖" if role == "opponent" else "🎓"
+                with st.chat_message("assistant", avatar=avatar):
+                    st.markdown(f"**{role.capitalize()}**")
+                    st.write(content)
+
+        if not turns_data:
+            st.info("No conversation turns found for this session.")
+
+        if eval_data is None and mode in ("coach", "opponent"):
+            st.markdown('<div class="chat-shortcuts">', unsafe_allow_html=True)
+            st.markdown(
+                '<div class="chat-shortcuts-label">Session shortcuts</div>',
+                unsafe_allow_html=True,
+            )
+            c_resume, c_eval = st.columns(2)
+            with c_resume:
+                if st.button(
+                    "Continue Debate",
+                    type="primary",
+                    use_container_width=True,
+                    key="view_continue",
+                ):
+                    if _try_resume_session(session_id):
+                        st.rerun()
+                    else:
+                        st.error("Session metadata missing — cannot resume.")
+            with c_eval:
+                if st.button(
+                    "Evaluate Session", use_container_width=True, key="view_evaluate"
+                ):
+                    _run_evaluation(session_id)
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        if eval_data:
+            st.markdown("---")
+            st.subheader("Evaluation")
+            scores = [
+                ("Clarity", eval_data["clarity"]),
+                ("Logical Consistency", eval_data["logical_consistency"]),
+                ("Evidence Quality", eval_data["evidence_quality"]),
+                ("Rebuttal Strength", eval_data["rebuttal_strength"]),
+            ]
+            cols = st.columns(4)
+            for col, (name, score) in zip(cols, scores):
+                pct = score / 5.0
+                bar_color = (
+                    "#4CAF50" if pct >= 0.8 else ("#F5A623" if pct >= 0.5 else "#888")
+                )
+                with col:
+                    st.metric(label=name, value=f"{score} / 5")
+                    filled = "█" * score
+                    empty = "░" * (5 - score)
+                    st.markdown(
+                        f'<span style="color:{bar_color};font-size:1.5rem">{filled}</span>'
+                        f'<span style="color:#555;font-size:1.5rem">{empty}</span>',
+                        unsafe_allow_html=True,
+                    )
+            st.markdown("---")
+            st.write(eval_data["summary"])
+
+
+# ── Session resumption ────────────────────────────────────────────────────────
+
+
+def _try_resume_session(session_id: uuid.UUID) -> bool:
+    """Restore an in-progress conversational session into st.session_state.
+
+    Returns True if the session was successfully restored. The caller should
+    call st.rerun() afterwards to switch to the conversation stage.
+    Handles both coach and opponent sub-modes transparently — the stored
+    session.mode ("coach" | "opponent") is used verbatim as sub_mode.
+    """
+    try:
+        with SessionLocal() as db:
+            sess = db.get(DBSession, session_id)
+            if sess is None or sess.mode not in ("coach", "opponent"):
+                return False
+            already_evaluated = (
+                db.query(DBEvaluation)
+                .filter(DBEvaluation.session_id == session_id)
+                .first()
+            ) is not None
+            if already_evaluated:
+                return False
+            # Capture scalars before the session closes
+            sess_id = sess.id
+            sess_topic = sess.topic
+            sess_mode = sess.mode  # "coach" or "opponent"
+    except Exception:
+        return False
+
+    meta = orchestrator.load_debate_meta(session_id)
+    if meta is None:
+        return False
+
+    turns = orchestrator.load_conversation_turns(session_id)
+
+    _reset()
+    st.session_state.stage = "debate"  # conversation UI stage
+    st.session_state.session_id = sess_id
+    st.session_state.topic = sess_topic
+    st.session_state.sub_mode = sess_mode  # "coach" or "opponent" from DB
+    st.session_state.mode = "conversational"
+    st.session_state.chosen_position = meta["chosen_side"]
+    st.session_state.starter = meta.get("starter", "user")
+    st.session_state.opponent_opened = True  # opening already in stored turns
+    st.session_state.position_pair = PositionPair(
+        for_statement=meta["for_statement"],
+        against_statement=meta["against_statement"],
+    )
+    st.session_state.messages = turns
+    return True
+
+
+# ── Persistent sessions sidebar ───────────────────────────────────────────────
+
+
+def _render_sessions_sidebar() -> None:
+    with st.sidebar:
+        st.markdown("## Debate Coach")
+        if st.session_state.stage != "setup":
+            if st.button("← New Session", use_container_width=True, type="primary"):
+                _reset()
+                st.rerun()
+        st.markdown("---")
+        st.markdown("#### Recent Sessions")
+
+        sessions_data: list[dict] = []
+        evaluated_ids: set = set()
+        resumable_ids: set = set()
+        try:
+            with SessionLocal() as db:
+                rows = (
+                    db.query(DBSession)
+                    .order_by(DBSession.created_at.desc())
+                    .limit(8)
+                    .all()
+                )
+                sids = [r.id for r in rows]
+                if sids:
+                    evaluated_ids = {
+                        ev.session_id
+                        for ev in db.query(DBEvaluation)
+                        .filter(DBEvaluation.session_id.in_(sids))
+                        .all()
+                    }
+                    resumable_ids = {
+                        row[0]
+                        for row in db.query(DBTurn.session_id)
+                        .filter(
+                            DBTurn.session_id.in_(sids),
+                            DBTurn.role == "session_meta",
+                        )
+                        .distinct()
+                        .all()
+                    }
+                sessions_data = [
+                    {
+                        "id": r.id,
+                        "topic": r.topic,
+                        "mode": r.mode,
+                        "created_at": r.created_at,
+                    }
+                    for r in rows
+                ]
+        except Exception:
+            sessions_data = []
+
+        _mode_labels = {
+            "coach": "Coach",
+            "opponent": "Opponent",
+            "report": "Research",
+        }
+
+        if sessions_data:
+            for sess in sessions_data:
+                label = _mode_labels.get(sess["mode"], sess["mode"].capitalize())
+                date_str = (
+                    sess["created_at"].strftime("%b %d") if sess["created_at"] else ""
+                )
+                topic_short = (
+                    sess["topic"]
+                    if len(sess["topic"]) <= 36
+                    else sess["topic"][:33] + "…"
+                )
+                is_active = (
+                    sess["id"] not in evaluated_ids
+                    and sess["id"] in resumable_ids
+                    and sess["mode"] in ("coach", "opponent")
+                )
+                status_dot = (
+                    "<span style='color:#4CAF50;font-size:0.65rem'>●</span> "
+                    if is_active
+                    else ""
+                )
+                status_suffix = " · <em>In progress</em>" if is_active else ""
+
+                col_text, col_btn = st.columns([5, 1], gap="small")
+                with col_text:
+                    st.markdown(
+                        f"<div style='font-size:0.88rem;font-weight:500;"
+                        f"line-height:1.3;padding-top:4px'>"
+                        f"{status_dot}{topic_short}</div>"
+                        f"<div style='font-size:0.75rem;opacity:0.5;"
+                        f"margin-top:1px;padding-bottom:4px'>"
+                        f"{label} · {date_str}{status_suffix}</div>",
+                        unsafe_allow_html=True,
+                    )
+                with col_btn:
+                    btn_icon = "↩" if is_active else "→"
+                    btn_help = "Resume session" if is_active else f"View: {topic_short}"
+                    if st.button(
+                        btn_icon,
+                        key=f"sess_{sess['id']}",
+                        help=btn_help,
+                        use_container_width=True,
+                    ):
+                        if is_active and _try_resume_session(sess["id"]):
+                            pass  # state already set
+                        else:
+                            st.session_state.view_session_id = sess["id"]
+                            st.session_state.stage = "view_session"
+                        st.rerun()
+                st.markdown(
+                    "<hr style='margin:2px 0;opacity:0.12'>",
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.caption("No sessions yet.")
+        st.markdown("---")
+
+
+# ── Router ─────────────────────────────────────────────────────────────────────
+
+_RENDERERS = {
+    "setup": render_setup,
+    "position_select": render_position_select,
+    "debate": render_debate,
+    "research": render_research,
+    "evaluation": render_evaluation,
+    "view_session": render_view_session,
+}
+
+_render_sessions_sidebar()
+_RENDERERS.get(st.session_state.stage, render_setup)()

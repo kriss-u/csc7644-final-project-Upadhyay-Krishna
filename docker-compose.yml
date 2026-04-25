@@ -46,7 +46,7 @@ services:
     networks:
       - debate_net
     ports:
-      - "8000:8000"
+      - "8501:8501"
     depends_on:
       ollama:
         condition: service_healthy
@@ -56,29 +56,18 @@ services:
       - .:/workspace
     env_file:
       - .env
+    environment:
+      # Disable CrewAI / OpenTelemetry telemetry
+      OTEL_SDK_DISABLED: "true"
+      CREWAI_TELEMETRY_OPT_OUT: "true"
+      # Disable Streamlit usage stats
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/v1/models')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 30s
-
-  openwebui:
-    image: ghcr.io/open-webui/open-webui:main
-    networks:
-      - debate_net
-    ports:
-      - "3000:8080"
-    depends_on:
-      app:
-        condition: service_healthy
-    environment:
-      # Points OpenWebUI at our debate-coach agent pipeline (OpenAI-compatible format).
-      # OPENAI_API_BASE_URL is OpenWebUI's config key name; no actual OpenAI account is used.
-      OPENAI_API_BASE_URL: http://app:8000/v1
-      OPENAI_API_KEY: not-needed
-    volumes:
-      - openwebui_data:/app/backend/data
 
 networks:
   debate_net:
@@ -87,4 +76,3 @@ networks:
 volumes:
   ollama_data:
   postgres_data:
-  openwebui_data:
