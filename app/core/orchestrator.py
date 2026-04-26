@@ -17,7 +17,7 @@ from app.db.session import SessionLocal
 
 logger = logging.getLogger(__name__)
 
-_EXIT_COMMANDS = {"exit", "quit"}
+_EXIT_COMMANDS = {"/exit", "/quit"}
 _POSITION_PREFIX = "The user is arguing the following position: "
 _OPPONENT_POSITION_PREFIX = "The opponent is arguing the following position: "
 _SESSION_META_ROLE = "session_meta"
@@ -31,21 +31,25 @@ def persist_debate_meta(
     starter: str,
 ) -> None:
     """Store the info needed to resume a debate after a page reload."""
-    content = json.dumps({
-        "chosen_side": chosen_side,
-        "for_statement": for_statement,
-        "against_statement": against_statement,
-        "starter": starter,
-    })
+    content = json.dumps(
+        {
+            "chosen_side": chosen_side,
+            "for_statement": for_statement,
+            "against_statement": against_statement,
+            "starter": starter,
+        }
+    )
     with SessionLocal() as db:
-        db.add(Turn(
-            session_id=session_id,
-            role=_SESSION_META_ROLE,
-            content=content,
-            token_count=0,
-            is_archived=False,
-            created_at=datetime.utcnow(),
-        ))
+        db.add(
+            Turn(
+                session_id=session_id,
+                role=_SESSION_META_ROLE,
+                content=content,
+                token_count=0,
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
         db.commit()
     logger.info("Persisted debate meta for session %s.", session_id)
 
@@ -134,17 +138,16 @@ def _build_evaluator_history(all_turns: list[Turn]) -> str:
     # Use summaries of archived turns + whatever is still live.
     summarizer_turns = [t for t in all_turns if t.role == "summarizer"]
     recent_turns = [
-        t for t in all_turns
-        if not t.is_archived and t.role in ("user", "opponent")
+        t for t in all_turns if not t.is_archived and t.role in ("user", "opponent")
     ]
     compact = _format_history(summarizer_turns + recent_turns)
     if token_counter.count_tokens(compact) <= _EVAL_HISTORY_TOKEN_BUDGET:
         return compact
 
     # Last resort: summarize everything in one shot and use that.
-    return run_summarizer(_format_history(
-        [t for t in all_turns if t.role in ("user", "opponent")]
-    ))
+    return run_summarizer(
+        _format_history([t for t in all_turns if t.role in ("user", "opponent")])
+    )
 
 
 def _compress_if_needed(session_id: uuid.UUID) -> None:

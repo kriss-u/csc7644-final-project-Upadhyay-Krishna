@@ -8,7 +8,7 @@ from app.db.session import SessionLocal
 
 logger = logging.getLogger(__name__)
 
-_THRESHOLD = 3000
+_THRESHOLD = 1500
 _ENCODING = tiktoken.get_encoding("cl100k_base")
 
 

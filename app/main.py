@@ -330,7 +330,7 @@ def _run_conversational(topic: str) -> None:
     else:
         print(C.info("Debate against the AI opponent."))
     print(C.info("Press Enter on a blank line to submit your turn."))
-    print(C.info("Type 'exit' or 'quit' then a blank line to end the session.\n"))
+    print(C.info("Type '/exit' or '/quit' then a blank line to end the session.\n"))
 
     if llm_opens:
         orchestrator.generate_opponent_opening(
@@ -352,7 +352,7 @@ def _run_conversational(topic: str) -> None:
         if not user_input:
             continue
 
-        is_exit = user_input.lower() in ("exit", "quit")
+        is_exit = user_input.strip() in ("/exit", "/quit")
 
         try:
             if is_exit:

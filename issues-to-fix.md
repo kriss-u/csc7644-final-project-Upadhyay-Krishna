@@ -40,5 +40,9 @@ These are the issues to fix:
     should use command like /exit or /quit. In the UI, that can be excluded
     since we already have the button.
 12. The retry mechanism for evaluate session seems broken. It doesn't show any
-    feedback in the UI. Furthermore, it is taking too much of time. Previously,
-    it was working perfectly fine.
+    feedback in the UI. Furthermore, it is taking too much of time.
+
+---
+
+1. The date parsing should be in local time. It looks like the UTC time is
+   displayed instead.

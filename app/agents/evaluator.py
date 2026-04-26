@@ -14,7 +14,7 @@ from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
 
-_MAX_RETRIES = 3
+_MAX_RETRIES = 2
 
 
 class EvaluationOutput(BaseModel):

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import threading
 import uuid
 from collections.abc import Generator
+from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import streamlit as st
+import streamlit.components.v1 as components
+from streamlit_javascript import st_javascript
 
 from app.agents.position import PositionPair, generate_positions
 from app.db.models import Evaluation as DBEvaluation
@@ -35,7 +40,19 @@ st.markdown(
     }
 
     .main .block-container {
-        padding-bottom: 8.5rem;
+        padding-bottom: 6rem;
+    }
+
+    /* ── Primary buttons use black ── */
+    [data-testid="stBaseButton-primary"],
+    button[kind="primary"] {
+        background-color: #1a1a1a !important;
+        border-color: #1a1a1a !important;
+        color: #ffffff !important;
+    }
+    [data-testid="stBaseButton-primary"]:hover {
+        background-color: #333 !important;
+        border-color: #333 !important;
     }
 
     /* ── Position cards ── */
@@ -60,6 +77,7 @@ st.markdown(
         border: 1px solid rgba(120,130,210,0.2);
         background: rgba(80,100,200,0.04);
         font-size: 0.9rem;
+        margin-bottom: 0.6rem;
     }
     .banner-topic { font-weight: 600; }
     .banner-side-for {
@@ -78,7 +96,45 @@ st.markdown(
     }
     .banner-mode { opacity: 0.6; font-size: 0.81rem; }
 
-    /* ── Sticky chat composer and shortcut row ── */
+    /* ── Position detail inline below banner ── */
+    .position-detail {
+        display: flex;
+        gap: 1.5rem;
+        padding: 0.5rem 0.85rem 0.8rem;
+        font-size: 0.84rem;
+    }
+    .position-detail-col { flex: 1; }
+    .position-detail-label {
+        font-weight: 600;
+        font-size: 0.78rem;
+        opacity: 0.6;
+        margin-bottom: 2px;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+    }
+    .position-detail-text { opacity: 0.85; }
+
+    /* ── Animated thinking indicator ── */
+    @keyframes thinking-blink {
+        0%, 100% { opacity: 1; }
+        50%       { opacity: 0.2; }
+    }
+    .thinking-indicator {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 1px;
+        font-style: italic;
+        opacity: 0.65;
+        font-size: 0.92rem;
+        padding: 4px 0;
+    }
+    .thinking-dot {
+        animation: thinking-blink 1.4s ease-in-out infinite;
+    }
+    .thinking-dot:nth-child(2) { animation-delay: 0.23s; }
+    .thinking-dot:nth-child(3) { animation-delay: 0.46s; }
+
+    /* ── Sticky chat composer ── */
     [data-testid="stChatInput"] {
         position: sticky;
         bottom: 0;
@@ -90,24 +146,6 @@ st.markdown(
             rgba(255, 255, 255, 0.95) 42%,
             rgba(255, 255, 255, 1) 100%
         );
-    }
-
-    .chat-shortcuts {
-        position: sticky;
-        bottom: var(--chat-composer-offset);
-        z-index: 85;
-        margin-top: 0.75rem;
-        margin-bottom: 0.35rem;
-        padding: 0.55rem 0.7rem;
-        border-radius: 10px;
-        border: 1px solid rgba(120, 130, 210, 0.22);
-        background: rgba(80, 100, 200, 0.06);
-    }
-
-    .chat-shortcuts-label {
-        font-size: 0.78rem;
-        opacity: 0.7;
-        margin-bottom: 0.4rem;
     }
 
     /* ── Sidebar session list — flat text style ── */
@@ -143,6 +181,13 @@ st.markdown(
         justify-content: center !important;
         overflow: visible !important;
     }
+
+    /* ── Message action row ── */
+    .msg-actions {
+        display: flex;
+        gap: 4px;
+        margin-top: 4px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -165,6 +210,7 @@ _DEFAULTS: dict[str, Any] = {
     "opponent_opened": False,
     "view_session_id": None,
     "research_raw": None,
+    "evaluating": False,
 }
 
 for _k, _v in _DEFAULTS.items():
@@ -175,6 +221,18 @@ for _k, _v in _DEFAULTS.items():
 def _reset() -> None:
     for k, v in _DEFAULTS.items():
         st.session_state[k] = v
+
+
+def _browser_tz() -> ZoneInfo | timezone:
+    """Return the browser timezone cached in session state (set at app entry)."""
+    return st.session_state.get("_browser_tz", timezone.utc)
+
+
+def _to_local(dt: datetime, fmt: str) -> str:
+    """Format a naive UTC datetime using the browser's local timezone."""
+    if dt is None:
+        return ""
+    return dt.replace(tzinfo=timezone.utc).astimezone(_browser_tz()).strftime(fmt)
 
 
 # ── Think-block stripper ───────────────────────────────────────────────────────
@@ -265,6 +323,78 @@ def _stream_gen(
             yield cleaned
 
 
+def _stream_with_indicator(
+    gen: Generator[str, None, None],
+    placeholder,
+) -> Generator[str, None, None]:
+    """Wrap a generator: clear *placeholder* on first yielded token."""
+    first = True
+    for chunk in gen:
+        if first:
+            placeholder.empty()
+            first = False
+        yield chunk
+
+
+# ── Thinking indicator HTML ────────────────────────────────────────────────────
+
+
+def _thinking_html() -> str:
+    return (
+        '<div class="thinking-indicator">'
+        "<span>Thinking</span>"
+        '<span class="thinking-dot">.</span>'
+        '<span class="thinking-dot">.</span>'
+        '<span class="thinking-dot">.</span>'
+        "</div>"
+    )
+
+
+# ── Per-message copy button ────────────────────────────────────────────────────
+
+
+def _copy_button(content: str, key: str) -> None:
+    """Render a single-click JS copy-to-clipboard button via an HTML component."""
+    c_json = json.dumps(content)
+    components.html(
+        f"""<!DOCTYPE html>
+<html><head><style>
+body {{ margin: 0; padding: 0; background: transparent; }}
+button {{
+  background: none;
+  border: 1px solid rgba(120,120,120,0.28);
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 7px;
+  color: rgba(110,110,110,0.8);
+  font-family: sans-serif;
+  transition: all 0.15s;
+}}
+button:hover {{ background: rgba(120,120,120,0.1); color: rgba(40,40,40,0.9); }}
+</style></head>
+<body>
+<button onclick="(function(btn){{
+  var txt={c_json};
+  function fb(){{
+    var ta=document.createElement('textarea');
+    ta.value=txt; ta.style.position='fixed'; ta.style.left='-9999px';
+    document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); document.body.removeChild(ta);
+    btn.textContent='✓'; setTimeout(function(){{btn.textContent='📋';}},1400);
+  }}
+  if(navigator.clipboard){{
+    navigator.clipboard.writeText(txt).then(function(){{
+      btn.textContent='✓'; setTimeout(function(){{btn.textContent='📋';}},1400);
+    }}).catch(fb);
+  }} else {{ fb(); }}
+}})(this)">📋</button>
+</body></html>""",
+        height=28,
+        scrolling=False,
+    )
+
+
 # ── Stage: setup ──────────────────────────────────────────────────────────────
 
 
@@ -345,7 +475,6 @@ def render_position_select() -> None:
 
     st.title("Choose Your Position")
     st.markdown(f"**Topic:** {topic}")
-    st.markdown("---")
 
     if st.session_state.position_pair is None:
         with st.spinner("Generating positions…"):
@@ -425,7 +554,7 @@ def _render_debate_banner(
     position_text: str,
     opp_text: str,
 ) -> None:
-    """Render compact debate information in a top banner."""
+    """Render compact debate information in a top banner with inline positions."""
     side_label = "FOR" if chosen == "for" else "AGAINST"
     side_class = "banner-side-for" if chosen == "for" else "banner-side-against"
     mode_label = "Opponent" if sub_mode == "opponent" else "Coach"
@@ -438,20 +567,21 @@ def _render_debate_banner(
         f"</div>",
         unsafe_allow_html=True,
     )
-    with st.expander("Position details", expanded=False):
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**Your position:**")
-            st.caption(position_text)
-        with c2:
-            st.markdown("**AI's position:**")
-            st.caption(opp_text)
+    c1, c2 = st.columns(2)
+    with c1:
+        st.caption("**Your position**")
+        st.caption(position_text)
+    with c2:
+        st.caption("**AI's position**")
+        st.caption(opp_text)
 
 
 def _render_session_sidebar_meta(
     topic: str,
     mode: str,
     chosen: str | None = None,
+    user_position: str = "",
+    ai_position: str = "",
 ) -> None:
     mode_label = (
         "Opponent"
@@ -459,44 +589,25 @@ def _render_session_sidebar_meta(
         else ("Coach" if mode == "coach" else mode.capitalize())
     )
     with st.sidebar:
-        st.markdown("### Session")
+        st.markdown("### Session Detail")
         st.caption(topic)
         st.caption(f"Mode: {mode_label}")
         if chosen in ("for", "against"):
             st.caption(f"Side: {chosen.upper()}")
-        st.markdown("---")
-
-
-def _render_chat_shortcuts(show_continue: bool = False) -> tuple[bool, bool]:
-    st.markdown('<div class="chat-shortcuts">', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="chat-shortcuts-label">Session shortcuts</div>',
-        unsafe_allow_html=True,
-    )
-    continue_clicked = False
-    if show_continue:
-        col_continue, col_eval = st.columns(2)
-        with col_continue:
-            continue_clicked = st.button(
-                "Continue Debate",
-                use_container_width=True,
-                key="shortcut_continue",
-            )
-    else:
-        col_eval = st.columns(1)[0]
-    with col_eval:
-        evaluate_clicked = st.button(
-            "Evaluate Session",
-            type="primary",
-            use_container_width=True,
-            key="shortcut_evaluate",
+        if user_position:
+            st.markdown("**Your position:**")
+            st.caption(user_position)
+        if ai_position:
+            st.markdown("**AI's position:**")
+            st.caption(ai_position)
+        st.markdown(
+            "<hr style='margin:6px 0;opacity:0.15'>",
+            unsafe_allow_html=True,
         )
-    st.markdown("</div>", unsafe_allow_html=True)
-    return continue_clicked, evaluate_clicked
 
 
-def _render_message(msg: dict, idx: int, last_user_idx: int) -> None:
-    """Render one message from history with copy / retry actions."""
+def _render_message(msg: dict, idx: int, last_user_idx: int, total: int) -> None:
+    """Render one message from history with copy / retry inside the bubble."""
     role = msg["role"]
     content = msg["content"]
 
@@ -507,32 +618,24 @@ def _render_message(msg: dict, idx: int, last_user_idx: int) -> None:
 
     if role == "user":
         with st.chat_message("user"):
-            st.markdown("**You**")
             st.write(content)
-        is_last = idx == last_user_idx
-        if is_last:
-            c_copy, c_retry, _ = st.columns([1, 1, 8])
-        else:
-            c_copy, _ = st.columns([1, 9])
-        with c_copy:
-            with st.popover("📋", help="Copy message"):
-                st.code(content, language=None)
-        if is_last:
-            with c_retry:
-                if st.button("↩", key=f"retry_{idx}", help="Retry this message"):
-                    st.session_state.messages = st.session_state.messages[:idx]
-                    st.session_state["_retry_msg"] = content
-                    st.rerun()
+            # Copy button always shown; retry only on very last message overall
+            col_copy, col_retry, _ = st.columns([1, 1, 8])
+            with col_copy:
+                _copy_button(content, key=f"cu_{idx}")
+            if idx == last_user_idx and idx == total - 1:
+                with col_retry:
+                    if st.button("↩", key=f"retry_{idx}", help="Retry this message"):
+                        st.session_state.messages = st.session_state.messages[:idx]
+                        st.session_state["_retry_msg"] = content
+                        st.rerun()
     else:
         avatar = "🤖" if role == "opponent" else "🎓"
         label = role.capitalize()
         with st.chat_message("assistant", avatar=avatar):
             st.markdown(f"**{label}**")
             st.write(content)
-        c_copy, _ = st.columns([1, 9])
-        with c_copy:
-            with st.popover("📋", help="Copy message"):
-                st.code(content, language=None)
+            _copy_button(content, key=f"ca_{idx}")
 
 
 def render_debate() -> None:
@@ -545,10 +648,27 @@ def render_debate() -> None:
     position_text = pair.for_statement if chosen == "for" else pair.against_statement
     opp_text = pair.against_statement if chosen == "for" else pair.for_statement
 
-    # ── Sidebar metadata and top banner ──
-    _render_session_sidebar_meta(topic, sub_mode, chosen)
+    # ── Sidebar: session detail + evaluate button ──
+    _render_session_sidebar_meta(
+        topic, sub_mode, chosen,
+        user_position=position_text,
+        ai_position=opp_text,
+    )
+    with st.sidebar:
+        if st.session_state.evaluating:
+            st.button("Evaluating…", disabled=True, key="eval_sidebar")
+        elif st.session_state.evaluation is None:
+            if st.button("Evaluate Session", key="eval_sidebar"):
+                st.session_state.evaluating = True
+                st.rerun()
+
+    # ── If evaluating, run it now (two-step for visible disabled state) ──
+    if st.session_state.evaluating:
+        _run_evaluation(session_id)
+        return
+
+    # ── Top banner ──
     _render_debate_banner(topic, chosen, sub_mode, position_text, opp_text)
-    st.markdown("---")
 
     # ── LLM opening (opponent mode, llm starts) ──
     if (
@@ -561,13 +681,16 @@ def render_debate() -> None:
         with st.chat_message("assistant", avatar="🤖"):
             st.markdown("**Opponent**")
             _thinking_ph = st.empty()
-            _thinking_ph.markdown("_Thinking…_")
+            _thinking_ph.markdown(_thinking_html(), unsafe_allow_html=True)
             full_opening = st.write_stream(
-                _stream_gen(
-                    orchestrator.generate_opponent_opening,
-                    session_id,
-                    result_box=rb,
-                    skip_label=True,
+                _stream_with_indicator(
+                    _stream_gen(
+                        orchestrator.generate_opponent_opening,
+                        session_id,
+                        result_box=rb,
+                        skip_label=True,
+                    ),
+                    _thinking_ph,
                 )
             )
             _thinking_ph.empty()
@@ -584,7 +707,7 @@ def render_debate() -> None:
         (i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), -1
     )
     for i, msg in enumerate(msgs):
-        _render_message(msg, i, last_user_idx)
+        _render_message(msg, i, last_user_idx, total=len(msgs))
 
     # ── Handle retry or fresh input ──
     retry_input: str | None = st.session_state.get("_retry_msg")
@@ -592,24 +715,18 @@ def render_debate() -> None:
         del st.session_state["_retry_msg"]
         user_input: str | None = retry_input
     else:
-        _, evaluate_clicked = _render_chat_shortcuts(show_continue=False)
-        if evaluate_clicked:
-            _run_evaluation(session_id)
-            return
-        user_input = st.chat_input(
-            "Your argument… (type 'exit' to end and get evaluated)"
-        )
+        user_input = st.chat_input("Your argument…")
 
     if not user_input:
         return
 
-    if user_input.lower().strip() in ("exit", "quit"):
-        _run_evaluation(session_id)
+    if user_input.strip() in ("/exit", "/quit"):
+        st.session_state.evaluating = True
+        st.rerun()
         return
 
     # ── Display new user message ──
     with st.chat_message("user"):
-        st.markdown("**You**")
         st.write(user_input)
     st.session_state.messages.append({"role": "user", "content": user_input})
 
@@ -622,15 +739,18 @@ def render_debate() -> None:
     with st.chat_message("assistant", avatar=avatar):
         st.markdown(f"**{label}**")
         _thinking_ph2 = st.empty()
-        _thinking_ph2.markdown("_Thinking…_")
+        _thinking_ph2.markdown(_thinking_html(), unsafe_allow_html=True)
         try:
             full_response = st.write_stream(
-                _stream_gen(
-                    orchestrator.handle_turn,
-                    session_id,
-                    user_input,
-                    result_box=rb2,
-                    skip_label=True,
+                _stream_with_indicator(
+                    _stream_gen(
+                        orchestrator.handle_turn,
+                        session_id,
+                        user_input,
+                        result_box=rb2,
+                        skip_label=True,
+                    ),
+                    _thinking_ph2,
                 )
             )
         except ValidationError as exc:
@@ -661,11 +781,12 @@ def render_debate() -> None:
 
 
 def _run_evaluation(session_id: uuid.UUID) -> None:
-    with st.spinner("Evaluating your session…"):
+    st.session_state.evaluating = False
+    with st.spinner("Evaluating your session… this may take a moment."):
         try:
             result = orchestrator.handle_turn(
                 session_id=session_id,
-                user_input="exit",
+                user_input="/exit",
                 on_chunk=None,
                 plain_text=True,
             )
@@ -676,6 +797,8 @@ def _run_evaluation(session_id: uuid.UUID) -> None:
         st.session_state.evaluation = result.evaluation
         st.session_state.stage = "evaluation"
         st.rerun()
+    else:
+        st.error("Evaluation returned no data. Please try again.")
 
 
 # ── Stage: research ───────────────────────────────────────────────────────────
@@ -687,7 +810,6 @@ def render_research() -> None:
 
     st.title("Research Report")
     st.markdown(f"**Topic:** {topic}")
-    st.markdown("---")
 
     if st.session_state.research is None:
         chunk_q: queue.Queue[str | None] = queue.Queue()
@@ -754,7 +876,6 @@ def render_evaluation() -> None:
     ev = st.session_state.evaluation
 
     st.title("Session Evaluation")
-    st.markdown("---")
 
     if ev is None:
         st.error("No evaluation data available.")
@@ -781,11 +902,17 @@ def render_evaluation() -> None:
                 unsafe_allow_html=True,
             )
 
-    st.markdown("---")
+    st.markdown(
+        "<hr style='margin:12px 0;opacity:0.15'>",
+        unsafe_allow_html=True,
+    )
     st.subheader("Summary")
     st.write(ev.summary)
 
-    st.markdown("---")
+    st.markdown(
+        "<hr style='margin:12px 0;opacity:0.15'>",
+        unsafe_allow_html=True,
+    )
     if st.button("Start New Session", type="primary"):
         _reset()
         st.rerun()
@@ -847,14 +974,17 @@ def render_view_session() -> None:
 
     _mode_labels = {"coach": "Coach", "opponent": "Opponent", "report": "Research"}
     mode_label = _mode_labels.get(mode, mode.capitalize())
-    date_str = created_at.strftime("%B %d, %Y") if created_at else ""
+    date_str = _to_local(created_at, "%B %d, %Y")
 
     _render_session_sidebar_meta(topic, mode)
 
     st.title(topic)
     st.caption(f"{mode_label} · {date_str}")
 
-    st.markdown("---")
+    st.markdown(
+        "<hr style='margin:12px 0;opacity:0.15'>",
+        unsafe_allow_html=True,
+    )
 
     if mode == "report":
         researcher_content = next((c for r, c in turns_data if r == "researcher"), None)
@@ -884,7 +1014,6 @@ def render_view_session() -> None:
                     st.caption(content)
             elif role == "user":
                 with st.chat_message("user"):
-                    st.markdown("**You**")
                     st.write(content)
             else:
                 avatar = "🤖" if role == "opponent" else "🎓"
@@ -896,11 +1025,6 @@ def render_view_session() -> None:
             st.info("No conversation turns found for this session.")
 
         if eval_data is None and mode in ("coach", "opponent"):
-            st.markdown('<div class="chat-shortcuts">', unsafe_allow_html=True)
-            st.markdown(
-                '<div class="chat-shortcuts-label">Session shortcuts</div>',
-                unsafe_allow_html=True,
-            )
             c_resume, c_eval = st.columns(2)
             with c_resume:
                 if st.button(
@@ -918,10 +1042,12 @@ def render_view_session() -> None:
                     "Evaluate Session", use_container_width=True, key="view_evaluate"
                 ):
                     _run_evaluation(session_id)
-            st.markdown("</div>", unsafe_allow_html=True)
 
         if eval_data:
-            st.markdown("---")
+            st.markdown(
+                "<hr style='margin:12px 0;opacity:0.15'>",
+                unsafe_allow_html=True,
+            )
             st.subheader("Evaluation")
             scores = [
                 ("Clarity", eval_data["clarity"]),
@@ -944,7 +1070,10 @@ def render_view_session() -> None:
                         f'<span style="color:#555;font-size:1.5rem">{empty}</span>',
                         unsafe_allow_html=True,
                     )
-            st.markdown("---")
+            st.markdown(
+                "<hr style='margin:12px 0;opacity:0.15'>",
+                unsafe_allow_html=True,
+            )
             st.write(eval_data["summary"])
 
 
@@ -952,13 +1081,7 @@ def render_view_session() -> None:
 
 
 def _try_resume_session(session_id: uuid.UUID) -> bool:
-    """Restore an in-progress conversational session into st.session_state.
-
-    Returns True if the session was successfully restored. The caller should
-    call st.rerun() afterwards to switch to the conversation stage.
-    Handles both coach and opponent sub-modes transparently — the stored
-    session.mode ("coach" | "opponent") is used verbatim as sub_mode.
-    """
+    """Restore an in-progress conversational session into st.session_state."""
     try:
         with SessionLocal() as db:
             sess = db.get(DBSession, session_id)
@@ -971,10 +1094,9 @@ def _try_resume_session(session_id: uuid.UUID) -> bool:
             ) is not None
             if already_evaluated:
                 return False
-            # Capture scalars before the session closes
             sess_id = sess.id
             sess_topic = sess.topic
-            sess_mode = sess.mode  # "coach" or "opponent"
+            sess_mode = sess.mode
     except Exception:
         return False
 
@@ -985,14 +1107,14 @@ def _try_resume_session(session_id: uuid.UUID) -> bool:
     turns = orchestrator.load_conversation_turns(session_id)
 
     _reset()
-    st.session_state.stage = "debate"  # conversation UI stage
+    st.session_state.stage = "debate"
     st.session_state.session_id = sess_id
     st.session_state.topic = sess_topic
-    st.session_state.sub_mode = sess_mode  # "coach" or "opponent" from DB
+    st.session_state.sub_mode = sess_mode
     st.session_state.mode = "conversational"
     st.session_state.chosen_position = meta["chosen_side"]
     st.session_state.starter = meta.get("starter", "user")
-    st.session_state.opponent_opened = True  # opening already in stored turns
+    st.session_state.opponent_opened = True
     st.session_state.position_pair = PositionPair(
         for_statement=meta["for_statement"],
         against_statement=meta["against_statement"],
@@ -1011,7 +1133,10 @@ def _render_sessions_sidebar() -> None:
             if st.button("← New Session", use_container_width=True, type="primary"):
                 _reset()
                 st.rerun()
-        st.markdown("---")
+        st.markdown(
+            "<hr style='margin:6px 0;opacity:0.15'>",
+            unsafe_allow_html=True,
+        )
         st.markdown("#### Recent Sessions")
 
         sessions_data: list[dict] = []
@@ -1062,61 +1187,63 @@ def _render_sessions_sidebar() -> None:
         }
 
         if sessions_data:
-            for sess in sessions_data:
-                label = _mode_labels.get(sess["mode"], sess["mode"].capitalize())
-                date_str = (
-                    sess["created_at"].strftime("%b %d") if sess["created_at"] else ""
-                )
-                topic_short = (
-                    sess["topic"]
-                    if len(sess["topic"]) <= 36
-                    else sess["topic"][:33] + "…"
-                )
-                is_active = (
-                    sess["id"] not in evaluated_ids
-                    and sess["id"] in resumable_ids
-                    and sess["mode"] in ("coach", "opponent")
-                )
-                status_dot = (
-                    "<span style='color:#4CAF50;font-size:0.65rem'>●</span> "
-                    if is_active
-                    else ""
-                )
-                status_suffix = " · <em>In progress</em>" if is_active else ""
+            with st.container(height=340, border=False):
+                for sess in sessions_data:
+                    label = _mode_labels.get(sess["mode"], sess["mode"].capitalize())
+                    date_str = _to_local(sess["created_at"], "%b %d")
+                    topic_short = (
+                        sess["topic"]
+                        if len(sess["topic"]) <= 36
+                        else sess["topic"][:33] + "…"
+                    )
+                    is_active = (
+                        sess["id"] not in evaluated_ids
+                        and sess["id"] in resumable_ids
+                        and sess["mode"] in ("coach", "opponent")
+                    )
+                    status_dot = (
+                        "<span style='color:#4CAF50;font-size:0.65rem'>●</span> "
+                        if is_active
+                        else ""
+                    )
+                    status_suffix = " · <em>In progress</em>" if is_active else ""
 
-                col_text, col_btn = st.columns([5, 1], gap="small")
-                with col_text:
+                    col_text, col_btn = st.columns([5, 1], gap="small")
+                    with col_text:
+                        st.markdown(
+                            f"<div style='font-size:0.88rem;font-weight:500;"
+                            f"line-height:1.3;padding-top:4px'>"
+                            f"{status_dot}{topic_short}</div>"
+                            f"<div style='font-size:0.75rem;opacity:0.5;"
+                            f"margin-top:1px;padding-bottom:4px'>"
+                            f"{label} · {date_str}{status_suffix}</div>",
+                            unsafe_allow_html=True,
+                        )
+                    with col_btn:
+                        btn_icon = "↩" if is_active else "→"
+                        btn_help = "Resume session" if is_active else f"View: {topic_short}"
+                        if st.button(
+                            btn_icon,
+                            key=f"sess_{sess['id']}",
+                            help=btn_help,
+                            use_container_width=True,
+                        ):
+                            if is_active and _try_resume_session(sess["id"]):
+                                pass
+                            else:
+                                st.session_state.view_session_id = sess["id"]
+                                st.session_state.stage = "view_session"
+                            st.rerun()
                     st.markdown(
-                        f"<div style='font-size:0.88rem;font-weight:500;"
-                        f"line-height:1.3;padding-top:4px'>"
-                        f"{status_dot}{topic_short}</div>"
-                        f"<div style='font-size:0.75rem;opacity:0.5;"
-                        f"margin-top:1px;padding-bottom:4px'>"
-                        f"{label} · {date_str}{status_suffix}</div>",
+                        "<hr style='margin:2px 0;opacity:0.12'>",
                         unsafe_allow_html=True,
                     )
-                with col_btn:
-                    btn_icon = "↩" if is_active else "→"
-                    btn_help = "Resume session" if is_active else f"View: {topic_short}"
-                    if st.button(
-                        btn_icon,
-                        key=f"sess_{sess['id']}",
-                        help=btn_help,
-                        use_container_width=True,
-                    ):
-                        if is_active and _try_resume_session(sess["id"]):
-                            pass  # state already set
-                        else:
-                            st.session_state.view_session_id = sess["id"]
-                            st.session_state.stage = "view_session"
-                        st.rerun()
-                st.markdown(
-                    "<hr style='margin:2px 0;opacity:0.12'>",
-                    unsafe_allow_html=True,
-                )
         else:
             st.caption("No sessions yet.")
-        st.markdown("---")
+        st.markdown(
+            "<hr style='margin:6px 0;opacity:0.15'>",
+            unsafe_allow_html=True,
+        )
 
 
 # ── Router ─────────────────────────────────────────────────────────────────────
@@ -1129,6 +1256,13 @@ _RENDERERS = {
     "evaluation": render_evaluation,
     "view_session": render_view_session,
 }
+
+_tz_raw = st_javascript("Intl.DateTimeFormat().resolvedOptions().timeZone")
+if isinstance(_tz_raw, str) and _tz_raw:
+    try:
+        st.session_state["_browser_tz"] = ZoneInfo(_tz_raw)
+    except ZoneInfoNotFoundError:
+        st.session_state["_browser_tz"] = timezone.utc
 
 _render_sessions_sidebar()
 _RENDERERS.get(st.session_state.stage, render_setup)()
