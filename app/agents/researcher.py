@@ -26,7 +26,7 @@ class DebateSide(BaseModel):
 
 
 class ResearchOutput(BaseModel):
-    """Structured output from the Researcher agent: two named sides, each with three arguments."""
+    """Structured output from the Researcher agent: two named sides, each with eight arguments."""
 
     sides: list[DebateSide]
 
@@ -52,7 +52,7 @@ def run_researcher(
         role="Debate Researcher",
         goal=(
             "Identify the two opposing positions on the debate topic, give each a "
-            "descriptive name, and generate three supporting arguments per side."
+            "descriptive name, and generate eight supporting arguments per side."
         ),
         backstory=(
             "You are an expert researcher with deep knowledge across many domains. "
@@ -66,7 +66,7 @@ def run_researcher(
     task = Task(
         description=prompt,
         expected_output=(
-            "Two named debate sides, each with exactly 3 arguments "
+            "Two named debate sides, each with exactly 8 arguments "
             "(claim and reasoning per argument)."
         ),
         agent=agent,
@@ -90,8 +90,8 @@ def _validate_counts(output: ResearchOutput) -> None:
             f"Researcher returned {len(output.sides)} sides; expected exactly 2."
         )
     for debate_side in output.sides:
-        if len(debate_side.arguments) != 3:
+        if len(debate_side.arguments) != 8:
             raise ValueError(
                 f"Researcher returned {len(debate_side.arguments)} arguments for side "
-                f"'{debate_side.side}'; expected exactly 3."
+                f"'{debate_side.side}'; expected exactly 8."
             )
