@@ -228,6 +228,8 @@ for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
+_SESSIONS_PAGE_SIZE = 8
+
 
 def _reset() -> None:
     for k, v in _DEFAULTS.items():
@@ -396,8 +398,8 @@ def _copy_button(content: str, key: str) -> None:
         "})(this)\">📋</button>"
         "</body></html>"
     )
-    src = "data:text/html;base64," + base64.b64encode(html.encode()).decode()
-    st.iframe(src=src, height=28, scrolling=False)
+    src = "data:text/html;charset=utf-8;base64," + base64.b64encode(html.encode()).decode()
+    st.iframe(src=src, height=28)
 
 
 # ── Stage: setup ──────────────────────────────────────────────────────────────
@@ -819,12 +821,13 @@ def render_debate() -> None:
         return
 
     # ── Display new user message ──
-    # Note: copy button intentionally omitted here — components.html() inside a
-    # chat_message context manager corrupts Streamlit's container stack during
-    # active streaming, causing the assistant response to land in the user bubble.
-    # The copy button appears naturally on the next render via _render_message.
+    # st.iframe (data-URI) doesn't corrupt Streamlit's container stack the way
+    # components.html() did, so we can show the copy button here safely.
     with st.chat_message("user"):
         st.write(user_input)
+        col_copy, _ = st.columns([1, 9])
+        with col_copy:
+            _copy_button(user_input, key="cu_live")
 
     # ── Stream agent response ──
     agent_role = "opponent" if sub_mode == "opponent" else "coach"
@@ -1058,7 +1061,7 @@ def render_view_session() -> None:
                 .order_by(DBTurn.created_at)
                 .all()
             )
-            turns_data = [(t.role, t.content) for t in turns]
+            turns_data = [(t.role, t.content, t.created_at) for t in turns]
 
             ev = (
                 db.query(DBEvaluation)
@@ -1086,11 +1089,37 @@ def render_view_session() -> None:
     mode_color = _mode_colors.get(mode_label, "inherit")
     date_str = _to_local(created_at, "%B %d, %Y")
 
-    _render_session_sidebar_meta(topic, mode)
+    view_meta = orchestrator.load_debate_meta(session_id)
+    view_chosen = view_meta.get("chosen_side") if view_meta else None
+    view_user_pos = ""
+    view_ai_pos = ""
+    if view_meta and view_chosen:
+        if view_chosen == "for":
+            view_user_pos = view_meta.get("for_statement", "")
+            view_ai_pos = view_meta.get("against_statement", "")
+        else:
+            view_user_pos = view_meta.get("against_statement", "")
+            view_ai_pos = view_meta.get("for_statement", "")
+
+    _render_session_sidebar_meta(
+        topic, mode,
+        chosen=view_chosen,
+        user_position=view_user_pos,
+        ai_position=view_ai_pos,
+    )
+
+    side_html = ""
+    if view_chosen in ("for", "against"):
+        _sc = "#4CAF50" if view_chosen == "for" else "#ef5350"
+        side_html = (
+            f' · <span style="color:{_sc};font-weight:600">'
+            f"{view_chosen.upper()}</span>"
+        )
 
     st.title(topic)
     st.markdown(
         f'<span style="color:{mode_color};font-weight:600">{mode_label}</span>'
+        f"{side_html}"
         f'<span style="opacity:0.55"> · {date_str}</span>',
         unsafe_allow_html=True,
     )
@@ -1101,7 +1130,9 @@ def render_view_session() -> None:
     )
 
     if mode == "report":
-        researcher_content = next((c for r, c in turns_data if r == "researcher"), None)
+        researcher_content = next(
+            (c for r, c, _ in turns_data if r == "researcher"), None
+        )
         if researcher_content:
             try:
                 output = ResearchOutput.model_validate_json(researcher_content)
@@ -1122,7 +1153,8 @@ def render_view_session() -> None:
         else:
             st.info("No research content found for this session.")
     else:
-        for role, content in turns_data:
+        for vi, (role, content, turn_ts) in enumerate(turns_data):
+            ts_str = _to_local(turn_ts, "%I:%M %p") if turn_ts else ""
             if role == "summarizer":
                 with st.chat_message("assistant", avatar="📄"):
                     st.markdown("**Summarizer**")
@@ -1130,11 +1162,23 @@ def render_view_session() -> None:
             elif role == "user":
                 with st.chat_message("user"):
                     st.write(content)
+                    _cp, _ts, _ = st.columns([1, 3, 6])
+                    with _cp:
+                        _copy_button(content, key=f"vcu_{vi}")
+                    with _ts:
+                        if ts_str:
+                            st.caption(ts_str)
             else:
                 avatar = "🤖" if role == "opponent" else "🎓"
                 with st.chat_message("assistant", avatar=avatar):
                     st.markdown(f"**{role.capitalize()}**")
                     st.write(content)
+                    _cp, _ts, _ = st.columns([1, 3, 6])
+                    with _cp:
+                        _copy_button(content, key=f"vca_{vi}")
+                    with _ts:
+                        if ts_str:
+                            st.caption(ts_str)
 
         if not turns_data:
             st.info("No conversation turns found for this session.")
@@ -1243,6 +1287,9 @@ def _try_resume_session(session_id: uuid.UUID) -> bool:
 
 
 def _render_sessions_sidebar() -> None:
+    if "_sessions_page" not in st.session_state:
+        st.session_state["_sessions_page"] = 0
+
     with st.sidebar:
         st.markdown("## Debate Coach")
         if st.session_state.stage != "setup":
@@ -1255,15 +1302,20 @@ def _render_sessions_sidebar() -> None:
         )
         st.markdown("#### Recent Sessions")
 
+        page = st.session_state["_sessions_page"]
         sessions_data: list[dict] = []
         evaluated_ids: set = set()
         resumable_ids: set = set()
+        session_metas: dict = {}
+        total_count = 0
         try:
             with SessionLocal() as db:
+                total_count = db.query(DBSession).count()
                 rows = (
                     db.query(DBSession)
                     .order_by(DBSession.created_at.desc())
-                    .limit(8)
+                    .limit(_SESSIONS_PAGE_SIZE)
+                    .offset(page * _SESSIONS_PAGE_SIZE)
                     .all()
                 )
                 sids = [r.id for r in rows]
@@ -1274,16 +1326,24 @@ def _render_sessions_sidebar() -> None:
                         .filter(DBEvaluation.session_id.in_(sids))
                         .all()
                     }
-                    resumable_ids = {
-                        row[0]
-                        for row in db.query(DBTurn.session_id)
+                    meta_rows = (
+                        db.query(DBTurn.session_id, DBTurn.content)
                         .filter(
                             DBTurn.session_id.in_(sids),
                             DBTurn.role == "session_meta",
                         )
-                        .distinct()
+                        .order_by(DBTurn.created_at.desc())
                         .all()
-                    }
+                    )
+                    seen: set = set()
+                    for _mr in meta_rows:
+                        resumable_ids.add(_mr.session_id)
+                        if _mr.session_id not in seen:
+                            seen.add(_mr.session_id)
+                            try:
+                                session_metas[_mr.session_id] = json.loads(_mr.content)
+                            except Exception:
+                                pass
                 sessions_data = [
                     {
                         "id": r.id,
@@ -1330,16 +1390,38 @@ def _render_sessions_sidebar() -> None:
                     )
                     status_suffix = " · <em>In progress</em>" if is_active else ""
 
+                    meta = session_metas.get(sess["id"])
+                    chosen_side = meta.get("chosen_side") if meta else None
+                    side_html = ""
+                    position_html = ""
+                    if chosen_side in ("for", "against"):
+                        side_color = "#4CAF50" if chosen_side == "for" else "#ef5350"
+                        side_html = (
+                            f" · <span style='color:{side_color};font-weight:600'>"
+                            f"{chosen_side.upper()}</span>"
+                        )
+                        stmt_key = "for_statement" if chosen_side == "for" else "against_statement"
+                        stmt = (meta or {}).get(stmt_key, "")
+                        if stmt:
+                            stmt_short = stmt if len(stmt) <= 72 else stmt[:69] + "…"
+                            position_html = (
+                                f"<div style='font-size:0.73rem;opacity:0.55;"
+                                f"margin-top:1px;padding-bottom:2px;"
+                                f"font-style:italic;line-height:1.35'>"
+                                f"{stmt_short}</div>"
+                            )
+
                     col_text, col_btn = st.columns([5, 1], gap="small")
                     with col_text:
                         st.markdown(
                             f"<div style='font-size:0.88rem;font-weight:500;"
                             f"line-height:1.3;padding-top:4px'>"
                             f"{status_dot}{topic_short}</div>"
-                            f"<div style='font-size:0.75rem;margin-top:1px;"
-                            f"padding-bottom:4px'>"
+                            f"<div style='font-size:0.75rem;margin-top:1px'>"
                             f"<span style='color:{label_color};font-weight:600'>{label}</span>"
-                            f"<span style='opacity:0.5'> · {date_str}{status_suffix}</span></div>",
+                            f"{side_html}"
+                            f"<span style='opacity:0.5'> · {date_str}{status_suffix}</span></div>"
+                            f"{position_html}",
                             unsafe_allow_html=True,
                         )
                     with col_btn:
@@ -1361,6 +1443,24 @@ def _render_sessions_sidebar() -> None:
                         "<hr style='margin:2px 0;opacity:0.12'>",
                         unsafe_allow_html=True,
                     )
+
+            total_pages = max(1, (total_count + _SESSIONS_PAGE_SIZE - 1) // _SESSIONS_PAGE_SIZE)
+            if total_pages > 1:
+                pg_c1, pg_c2, pg_c3 = st.columns([1, 2, 1])
+                with pg_c1:
+                    if page > 0 and st.button("←", key="pg_prev", use_container_width=True):
+                        st.session_state["_sessions_page"] = page - 1
+                        st.rerun()
+                with pg_c2:
+                    st.markdown(
+                        f"<div style='text-align:center;font-size:0.75rem;"
+                        f"opacity:0.55;padding-top:6px'>{page + 1} / {total_pages}</div>",
+                        unsafe_allow_html=True,
+                    )
+                with pg_c3:
+                    if page < total_pages - 1 and st.button("→", key="pg_next", use_container_width=True):
+                        st.session_state["_sessions_page"] = page + 1
+                        st.rerun()
         else:
             st.caption("No sessions yet.")
         st.markdown(
