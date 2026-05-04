@@ -10,6 +10,7 @@ from json_repair import repair_json
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from app.agents import _ChunkListener, make_llm
+from app.config import settings
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,7 @@ def run_evaluator(
     template = load_template("evaluator")
     prompt = template.format(history=history_text, user_position=user_position)
 
-    llm = make_llm()
+    llm = make_llm(model=settings.ollama_evaluator_model)
     agent = Agent(
         role="Debate Evaluator",
         goal="Score the user's overall debate performance across the full session.",

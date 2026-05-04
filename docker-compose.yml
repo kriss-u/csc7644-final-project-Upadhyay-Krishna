@@ -10,7 +10,7 @@ services:
     entrypoint:
       - /bin/sh
       - -c
-      - "ollama serve & sleep 5 && ollama pull ${OLLAMA_MODEL} && ollama pull ${OLLAMA_POSITION_MODEL} && wait"
+      - "ollama serve & sleep 5 && ollama pull ${OLLAMA_MODEL} && ollama pull ${OLLAMA_POSITION_MODEL} && ollama pull ${OLLAMA_RESEARCH_MODEL} && ollama pull ${OLLAMA_EVALUATOR_MODEL} && wait"
     healthcheck:
       test: ["CMD", "ollama", "list"]
       interval: 30s

@@ -6,9 +6,22 @@ Do NOT provide arguments, analysis, or reasoning. Generate only two concise posi
 Each statement must be a single declarative sentence that a debater can clearly argue for or against.
 Do NOT use question form. Do NOT use hedging language like "may" or "could".
 
+DICHOTOMY REQUIREMENT:
+The two positions MUST be direct logical opposites — the FOR statement makes a specific claim about the topic, and the AGAINST statement must directly negate or contradict that exact claim. They must address the same core question. A debater arguing FOR should be arguing against the AGAINST position and vice versa.
+
+BAD example for topic "Is a hotdog a sandwich?":
+  for_statement: "A hotdog is a complete food."       ← wrong, this does not address the topic's claim
+  against_statement: "A hotdog is not a sandwich."    ← correct, but the pair is not a dichotomy
+
+GOOD example for topic "Is a hotdog a sandwich?":
+  for_statement: "A hotdog is a sandwich."
+  against_statement: "A hotdog is not a sandwich."
+
+The for_statement should be the direct affirmative answer to the topic's core question. The against_statement must be the direct negation of the for_statement.
+
 EXPECTED OUTPUT FORMAT:
 Return a JSON object with exactly two fields:
-- "for_statement": the affirmative position (one declarative sentence arguing in favour of the core claim)
-- "against_statement": the opposing position (one declarative sentence arguing against the core claim)
+- "for_statement": the affirmative position (one declarative sentence directly asserting the core claim of the topic)
+- "against_statement": the opposing position (the direct logical negation of for_statement)
 
 Topic: {topic}

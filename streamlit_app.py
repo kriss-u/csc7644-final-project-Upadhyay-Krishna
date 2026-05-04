@@ -55,6 +55,17 @@ st.markdown(
         border-color: #333 !important;
     }
 
+    /* ── Green evaluate button (marker-based targeting) ── */
+    div:has(#eval-btn-marker) + div button {
+        background-color: #2E7D32 !important;
+        border-color: #2E7D32 !important;
+        color: #ffffff !important;
+    }
+    div:has(#eval-btn-marker) + div button:hover {
+        background-color: #388E3C !important;
+        border-color: #388E3C !important;
+    }
+
     /* ── Position cards ── */
     .position-card {
         border: 2px solid;
@@ -310,6 +321,7 @@ def _stream_gen(
     threading.Thread(target=_run, daemon=True).start()
 
     first = True
+    leading_done = False
     while True:
         chunk = q.get()
         if chunk is None:
@@ -319,6 +331,11 @@ def _stream_gen(
             continue
         first = False
         cleaned = stripper.feed(chunk)
+        if not leading_done:
+            cleaned = cleaned.lstrip("\n")
+            if not cleaned:
+                continue
+            leading_done = True
         if cleaned:
             yield cleaned
 
@@ -355,7 +372,10 @@ def _thinking_html() -> str:
 
 def _copy_button(content: str, key: str) -> None:
     """Render a single-click JS copy-to-clipboard button via an HTML component."""
-    c_json = json.dumps(content)
+    # Use a <script> block to hold the text — avoids breaking the onclick=""
+    # attribute when json.dumps produces a string whose outer double-quotes
+    # clash with the HTML attribute delimiter.
+    c_json = json.dumps(content).replace("</", "<\\/")
     components.html(
         f"""<!DOCTYPE html>
 <html><head><style>
@@ -374,8 +394,9 @@ button {{
 button:hover {{ background: rgba(120,120,120,0.1); color: rgba(40,40,40,0.9); }}
 </style></head>
 <body>
+<script>var _cpTxt = {c_json};</script>
 <button onclick="(function(btn){{
-  var txt={c_json};
+  var txt=_cpTxt;
   function fb(){{
     var ta=document.createElement('textarea');
     ta.value=txt; ta.style.position='fixed'; ta.style.left='-9999px';
@@ -567,13 +588,17 @@ def _render_debate_banner(
         f"</div>",
         unsafe_allow_html=True,
     )
-    c1, c2 = st.columns(2)
-    with c1:
+    if sub_mode == "opponent":
+        c1, c2 = st.columns(2)
+        with c1:
+            st.caption("**Your position**")
+            st.caption(position_text)
+        with c2:
+            st.caption("**AI's position**")
+            st.caption(opp_text)
+    else:
         st.caption("**Your position**")
         st.caption(position_text)
-    with c2:
-        st.caption("**AI's position**")
-        st.caption(opp_text)
 
 
 def _render_session_sidebar_meta(
@@ -588,16 +613,29 @@ def _render_session_sidebar_meta(
         if mode == "opponent"
         else ("Coach" if mode == "coach" else mode.capitalize())
     )
+    mode_color = (
+        "#FF9800" if mode == "opponent"
+        else ("#2196F3" if mode == "coach" else "#9C27B0")
+    )
     with st.sidebar:
         st.markdown("### Session Detail")
         st.caption(topic)
-        st.caption(f"Mode: {mode_label}")
+        st.markdown(
+            f'<span style="color:{mode_color};font-weight:600;font-size:0.85rem">'
+            f"Mode: {mode_label}</span>",
+            unsafe_allow_html=True,
+        )
         if chosen in ("for", "against"):
-            st.caption(f"Side: {chosen.upper()}")
+            side_color = "#4CAF50" if chosen == "for" else "#ef5350"
+            st.markdown(
+                f'<span style="color:{side_color};font-weight:600;font-size:0.85rem">'
+                f"Side: {chosen.upper()}</span>",
+                unsafe_allow_html=True,
+            )
         if user_position:
             st.markdown("**Your position:**")
             st.caption(user_position)
-        if ai_position:
+        if ai_position and mode == "opponent":
             st.markdown("**AI's position:**")
             st.caption(ai_position)
         st.markdown(
@@ -658,17 +696,57 @@ def render_debate() -> None:
         if st.session_state.evaluating:
             st.button("Evaluating…", disabled=True, key="eval_sidebar")
         elif st.session_state.evaluation is None:
+            st.markdown('<div id="eval-btn-marker"></div>', unsafe_allow_html=True)
             if st.button("Evaluate Session", key="eval_sidebar"):
                 st.session_state.evaluating = True
                 st.rerun()
 
-    # ── If evaluating, run it now (two-step for visible disabled state) ──
-    if st.session_state.evaluating:
-        _run_evaluation(session_id)
-        return
-
     # ── Top banner ──
     _render_debate_banner(topic, chosen, sub_mode, position_text, opp_text)
+
+    # ── If evaluating, show messages then stream evaluator response ──
+    if st.session_state.evaluating:
+        msgs = st.session_state.messages
+        last_user_idx = next(
+            (i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), -1
+        )
+        for i, msg in enumerate(msgs):
+            _render_message(msg, i, last_user_idx, total=len(msgs))
+
+        rb_ev: dict = {}
+        with st.chat_message("assistant", avatar="🎓"):
+            st.markdown("**Evaluator**")
+            _eval_thinking_ph = st.empty()
+            _eval_thinking_ph.markdown(_thinking_html(), unsafe_allow_html=True)
+            st.write_stream(
+                _stream_with_indicator(
+                    _stream_gen(
+                        orchestrator.handle_turn,
+                        session_id,
+                        "/exit",
+                        result_box=rb_ev,
+                        skip_label=True,
+                    ),
+                    _eval_thinking_ph,
+                )
+            )
+            _eval_thinking_ph.empty()
+
+        if "err" in rb_ev:
+            st.error(str(rb_ev["err"]))
+            st.session_state.evaluating = False
+            return
+
+        turn_result = rb_ev.get("ok")
+        if turn_result is not None and turn_result.evaluation is not None:
+            st.session_state.evaluating = False
+            st.session_state.evaluation = turn_result.evaluation
+            st.session_state.stage = "evaluation"
+            st.rerun()
+        else:
+            st.error("Evaluation returned no data. Please try again.")
+            st.session_state.evaluating = False
+        return
 
     # ── LLM opening (opponent mode, llm starts) ──
     if (
@@ -726,9 +804,12 @@ def render_debate() -> None:
         return
 
     # ── Display new user message ──
+    # Note: copy button intentionally omitted here — components.html() inside a
+    # chat_message context manager corrupts Streamlit's container stack during
+    # active streaming, causing the assistant response to land in the user bubble.
+    # The copy button appears naturally on the next render via _render_message.
     with st.chat_message("user"):
         st.write(user_input)
-    st.session_state.messages.append({"role": "user", "content": user_input})
 
     # ── Stream agent response ──
     agent_role = "opponent" if sub_mode == "opponent" else "coach"
@@ -736,6 +817,7 @@ def render_debate() -> None:
     label = agent_role.capitalize()
 
     rb2: dict = {}
+    full_response = ""
     with st.chat_message("assistant", avatar=avatar):
         st.markdown(f"**{label}**")
         _thinking_ph2 = st.empty()
@@ -756,24 +838,30 @@ def render_debate() -> None:
         except ValidationError as exc:
             _thinking_ph2.empty()
             st.error(str(exc))
+            st.session_state.messages = orchestrator.load_all_display_turns(session_id)
             return
         _thinking_ph2.empty()
+
+        # Show copy button once streaming is done (rb2 is populated at this point)
+        if "err" not in rb2:
+            _tr = rb2.get("ok")
+            _preview = (
+                (_tr.opponent if sub_mode == "opponent" else _tr.coach)
+                if _tr is not None
+                else str(full_response or "").strip()
+            )
+            _copy_button(_preview, key="ca_live")
+
+    # Reload all turns from DB — picks up the new user+agent rows and any
+    # summarizer turns created by compression during handle_turn, while keeping
+    # archived turns visible so the full conversation is never hidden.
+    st.session_state.messages = orchestrator.load_all_display_turns(session_id)
 
     if "err" in rb2:
         st.error(str(rb2["err"]))
         return
 
-    # Prefer the authoritative return value over streamed concatenation
     turn_result = rb2.get("ok")
-    if turn_result is not None:
-        agent_content = (
-            turn_result.opponent if sub_mode == "opponent" else turn_result.coach
-        )
-    else:
-        agent_content = str(full_response or "").strip()
-
-    st.session_state.messages.append({"role": agent_role, "content": agent_content})
-
     if turn_result is not None and turn_result.evaluation is not None:
         st.session_state.evaluation = turn_result.evaluation
         st.session_state.stage = "evaluation"
@@ -977,13 +1065,19 @@ def render_view_session() -> None:
         return
 
     _mode_labels = {"coach": "Coach", "opponent": "Opponent", "report": "Research"}
+    _mode_colors = {"Coach": "#2196F3", "Opponent": "#FF9800", "Research": "#9C27B0"}
     mode_label = _mode_labels.get(mode, mode.capitalize())
+    mode_color = _mode_colors.get(mode_label, "inherit")
     date_str = _to_local(created_at, "%B %d, %Y")
 
     _render_session_sidebar_meta(topic, mode)
 
     st.title(topic)
-    st.caption(f"{mode_label} · {date_str}")
+    st.markdown(
+        f'<span style="color:{mode_color};font-weight:600">{mode_label}</span>'
+        f'<span style="opacity:0.55"> · {date_str}</span>',
+        unsafe_allow_html=True,
+    )
 
     st.markdown(
         "<hr style='margin:12px 0;opacity:0.15'>",
@@ -1042,6 +1136,7 @@ def render_view_session() -> None:
                     else:
                         st.error("Session metadata missing — cannot resume.")
             with c_eval:
+                st.markdown('<div id="eval-btn-marker"></div>', unsafe_allow_html=True)
                 if st.button(
                     "Evaluate Session", use_container_width=True, key="view_evaluate"
                 ):
@@ -1108,7 +1203,7 @@ def _try_resume_session(session_id: uuid.UUID) -> bool:
     if meta is None:
         return False
 
-    turns = orchestrator.load_conversation_turns(session_id)
+    turns = orchestrator.load_all_display_turns(session_id)
 
     _reset()
     st.session_state.stage = "debate"
@@ -1189,11 +1284,17 @@ def _render_sessions_sidebar() -> None:
             "opponent": "Opponent",
             "report": "Research",
         }
+        _mode_colors = {
+            "Coach": "#2196F3",
+            "Opponent": "#FF9800",
+            "Research": "#9C27B0",
+        }
 
         if sessions_data:
             with st.container(height=340, border=False):
                 for sess in sessions_data:
                     label = _mode_labels.get(sess["mode"], sess["mode"].capitalize())
+                    label_color = _mode_colors.get(label, "inherit")
                     date_str = _to_local(sess["created_at"], "%b %d")
                     topic_short = (
                         sess["topic"]
@@ -1218,9 +1319,10 @@ def _render_sessions_sidebar() -> None:
                             f"<div style='font-size:0.88rem;font-weight:500;"
                             f"line-height:1.3;padding-top:4px'>"
                             f"{status_dot}{topic_short}</div>"
-                            f"<div style='font-size:0.75rem;opacity:0.5;"
-                            f"margin-top:1px;padding-bottom:4px'>"
-                            f"{label} · {date_str}{status_suffix}</div>",
+                            f"<div style='font-size:0.75rem;margin-top:1px;"
+                            f"padding-bottom:4px'>"
+                            f"<span style='color:{label_color};font-weight:600'>{label}</span>"
+                            f"<span style='opacity:0.5'> · {date_str}{status_suffix}</span></div>",
                             unsafe_allow_html=True,
                         )
                     with col_btn:

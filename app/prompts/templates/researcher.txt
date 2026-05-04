@@ -8,8 +8,8 @@ The two sides of the debate have already been defined. Your only job is to gener
 EXPECTED OUTPUT FORMAT:
 {format_instructions}
 Return a JSON object with:
-  - "side_1_arguments": an array of exactly 8 objects for the FOR side
-  - "side_2_arguments": an array of exactly 8 objects for the AGAINST side
+  - "side_1_arguments": an array of exactly {num_arguments} objects for the FOR side
+  - "side_2_arguments": an array of exactly {num_arguments} objects for the AGAINST side
 Each argument object must have "claim" (one sentence) and "reasoning" (two to four sentences that explain the logic and include at least one concrete real-world example or historical case).
 
 Topic: {topic}
@@ -18,4 +18,4 @@ PRE-DEFINED SIDES:
   - Side 1 (FOR): {for_statement}
   - Side 2 (AGAINST): {against_statement}
 
-Generate exactly 8 arguments for each side. Do not rename or redefine the sides.
+Generate exactly {num_arguments} arguments for each side. Do not rename or redefine the sides.

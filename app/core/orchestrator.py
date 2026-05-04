@@ -86,6 +86,26 @@ def load_conversation_turns(session_id: uuid.UUID) -> list[dict]:
         return [{"role": t.role, "content": t.content} for t in turns]
 
 
+def load_all_display_turns(session_id: uuid.UUID) -> list[dict]:
+    """Return ALL display-ready turns including archived ones.
+
+    Used by the Streamlit UI so the full conversation stays visible even
+    after compression.  Archived user/coach/opponent turns appear before the
+    summarizer entry that replaced them, giving the reader the complete history.
+    """
+    with SessionLocal() as db:
+        turns = (
+            db.query(Turn)
+            .filter(
+                Turn.session_id == session_id,
+                Turn.role.in_(["user", "coach", "opponent", "summarizer"]),
+            )
+            .order_by(Turn.created_at)
+            .all()
+        )
+        return [{"role": t.role, "content": t.content} for t in turns]
+
+
 def _extract_user_position(turns: list[Turn]) -> str:
     """Return the user's chosen debate position from the session turns, or ''."""
     for t in turns:

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from app.agents import make_llm, _ChunkListener
 from app.agents.position import PositionPair
+from app.config import settings
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ class DebateSide(BaseModel):
 
 
 class ResearchOutput(BaseModel):
-    """Structured output from the Researcher agent: two named sides, each with eight arguments."""
+    """Structured output from the Researcher agent: two named sides with arguments."""
 
     sides: list[DebateSide]
 
@@ -39,7 +40,10 @@ class _ArgumentsOutput(BaseModel):
     side_2_arguments: list[Argument]
 
 
-_FMT_PLAIN = "Do NOT use markdown formatting inside any JSON string values (no bold, italics, or LaTeX). Write reasoning in clear plain prose."
+_FMT_PLAIN = (
+    "Do NOT use markdown formatting inside any JSON string values"
+    " (no bold, italics, or LaTeX). Write reasoning in clear plain prose."
+)
 _FMT_RICH = "You may use markdown formatting inside JSON string values where appropriate."
 
 
@@ -54,19 +58,21 @@ def run_researcher(
     The side names come from the position agent (PositionPair); the researcher
     only generates claims and reasoning, avoiding redundant side-name generation.
     """
+    num_arguments = settings.research_arguments_per_side
     template = load_template("researcher")
     prompt = template.format(
         topic=topic,
         format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
         for_statement=positions.for_statement,
         against_statement=positions.against_statement,
+        num_arguments=num_arguments,
     )
 
-    llm = make_llm()
+    llm = make_llm(model=settings.ollama_research_model)
     agent = Agent(
         role="Debate Researcher",
         goal=(
-            "Generate eight supporting arguments for each of the two pre-defined debate "
+            f"Generate {num_arguments} supporting arguments for each of the two pre-defined debate "
             "positions on the given topic."
         ),
         backstory=(
@@ -82,7 +88,7 @@ def run_researcher(
         description=prompt,
         expected_output=(
             "Two arrays of arguments: side_1_arguments and side_2_arguments, "
-            "each containing exactly 8 argument objects (claim + reasoning)."
+            f"each containing exactly {num_arguments} argument objects (claim + reasoning)."
         ),
         agent=agent,
         output_pydantic=_ArgumentsOutput,
@@ -122,9 +128,3 @@ def _validate_counts(output: ResearchOutput) -> None:
         raise ValueError(
             f"Researcher returned {len(output.sides)} sides; expected exactly 2."
         )
-    for debate_side in output.sides:
-        if len(debate_side.arguments) != 8:
-            raise ValueError(
-                f"Researcher returned {len(debate_side.arguments)} arguments for side "
-                f"'{debate_side.side}'; expected exactly 8."
-            )
