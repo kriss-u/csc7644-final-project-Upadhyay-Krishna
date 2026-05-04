@@ -8,7 +8,7 @@ from crewai.events import BaseEventListener, LLMStreamChunkEvent
 from app.config import settings
 
 
-def make_llm() -> LLM:
+def make_llm(model: str | None = None) -> LLM:
     """Construct the shared LLM instance for all agents.
 
     Reads model, base URL, and thinking preference from settings.  The ``think``
@@ -37,7 +37,7 @@ def make_llm() -> LLM:
         kwargs["extra_body"] = extra_body
 
     return LLM(
-        model=f"ollama/{settings.ollama_model}",
+        model=f"ollama/{model or settings.ollama_model}",
         base_url=settings.ollama_base_url,
         stream=True,
         **kwargs,

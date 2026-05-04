@@ -820,7 +820,11 @@ def render_research() -> None:
 
         def _run() -> None:
             try:
-                output = run_researcher(topic, on_chunk=_on_chunk, plain_text=True)
+                positions = generate_positions(topic, on_chunk=_on_chunk)
+                _on_chunk("\n\n")
+                output = run_researcher(
+                    topic, positions=positions, on_chunk=_on_chunk, plain_text=True
+                )
                 rb["ok"] = output
             except Exception as exc:
                 rb["err"] = exc

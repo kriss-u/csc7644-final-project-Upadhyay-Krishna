@@ -476,8 +476,11 @@ def _stream_report(session_id: uuid.UUID, topic: str) -> StreamingResponse:
 
     def worker(q: queue.Queue) -> None:
         try:
-            q.put(f"*Researching topic: {topic}...*\n\n")
-            output = run_researcher(topic)
+            def on_chunk(text: str) -> None:
+                q.put(text)
+
+            positions = generate_positions(topic, on_chunk=on_chunk)
+            output = run_researcher(topic, positions=positions, on_chunk=on_chunk)
             orchestrator.persist_research(session_id, output)
             q.put(_format_research(output, topic))
         except Exception:
@@ -739,7 +742,8 @@ def chat_completions(
     if mode == "report":
         if request.stream:
             return _stream_report(session_uuid, topic)
-        output = run_researcher(topic)
+        positions = generate_positions(topic)
+        output = run_researcher(topic, positions=positions)
         orchestrator.persist_research(session_uuid, output)
         return _non_streaming_response(_format_research(output, topic))
 

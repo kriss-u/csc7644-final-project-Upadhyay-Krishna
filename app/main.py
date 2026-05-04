@@ -196,7 +196,8 @@ def _stream_research(topic: str) -> ResearchOutput:
 
     t = threading.Thread(target=_spin, daemon=True)
     t.start()
-    output = run_researcher(topic, on_chunk=on_chunk, plain_text=True)
+    positions = generate_positions(topic, on_chunk=on_chunk)
+    output = run_researcher(topic, positions=positions, on_chunk=on_chunk, plain_text=True)
     _stop.set()
     t.join()
     if _started[0]:

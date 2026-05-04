@@ -1,4 +1,4 @@
-"""Researcher agent: generates named debate sides with supporting arguments."""
+"""Researcher agent: generates arguments for two pre-defined debate sides."""
 import logging
 from collections.abc import Callable
 
@@ -6,6 +6,7 @@ from crewai import Agent, Crew, Task
 from pydantic import BaseModel
 
 from app.agents import make_llm, _ChunkListener
+from app.agents.position import PositionPair
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -19,8 +20,9 @@ class Argument(BaseModel):
 
 
 class DebateSide(BaseModel):
-    """One side of a debate: a descriptive name and its supporting arguments."""
+    """One side of a debate: stable ID, descriptive name, and supporting arguments."""
 
+    side_id: str
     side: str
     arguments: list[Argument]
 
@@ -31,28 +33,41 @@ class ResearchOutput(BaseModel):
     sides: list[DebateSide]
 
 
+# Internal model that mirrors the LLM output format (arguments only, no side names).
+class _ArgumentsOutput(BaseModel):
+    side_1_arguments: list[Argument]
+    side_2_arguments: list[Argument]
+
+
 _FMT_PLAIN = "Do NOT use markdown formatting inside any JSON string values (no bold, italics, or LaTeX). Write reasoning in clear plain prose."
 _FMT_RICH = "You may use markdown formatting inside JSON string values where appropriate."
 
 
 def run_researcher(
     topic: str,
+    positions: PositionPair,
     on_chunk: Callable[[str], None] | None = None,
     plain_text: bool = False,
 ) -> ResearchOutput:
-    """Generate two named debate positions with supporting arguments for a topic."""
+    """Generate arguments for two pre-defined debate positions.
+
+    The side names come from the position agent (PositionPair); the researcher
+    only generates claims and reasoning, avoiding redundant side-name generation.
+    """
     template = load_template("researcher")
     prompt = template.format(
         topic=topic,
         format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
+        for_statement=positions.for_statement,
+        against_statement=positions.against_statement,
     )
 
     llm = make_llm()
     agent = Agent(
         role="Debate Researcher",
         goal=(
-            "Identify the two opposing positions on the debate topic, give each a "
-            "descriptive name, and generate eight supporting arguments per side."
+            "Generate eight supporting arguments for each of the two pre-defined debate "
+            "positions on the given topic."
         ),
         backstory=(
             "You are an expert researcher with deep knowledge across many domains. "
@@ -66,11 +81,11 @@ def run_researcher(
     task = Task(
         description=prompt,
         expected_output=(
-            "Two named debate sides, each with exactly 8 arguments "
-            "(claim and reasoning per argument)."
+            "Two arrays of arguments: side_1_arguments and side_2_arguments, "
+            "each containing exactly 8 argument objects (claim + reasoning)."
         ),
         agent=agent,
-        output_pydantic=ResearchOutput,
+        output_pydantic=_ArgumentsOutput,
     )
 
     _listener = (
@@ -79,9 +94,27 @@ def run_researcher(
     crew = Crew(agents=[agent], tasks=[task], verbose=False)
     result = crew.kickoff()
 
-    output: ResearchOutput = result.pydantic
+    raw: _ArgumentsOutput = result.pydantic
+    output = _assemble_output(raw, positions)
     _validate_counts(output)
     return output
+
+
+def _assemble_output(raw: _ArgumentsOutput, positions: PositionPair) -> ResearchOutput:
+    return ResearchOutput(
+        sides=[
+            DebateSide(
+                side_id="side_1",
+                side=positions.for_statement,
+                arguments=raw.side_1_arguments,
+            ),
+            DebateSide(
+                side_id="side_2",
+                side=positions.against_statement,
+                arguments=raw.side_2_arguments,
+            ),
+        ]
+    )
 
 
 def _validate_counts(output: ResearchOutput) -> None:

@@ -1,10 +1,12 @@
 """Position agent: converts a debate topic into two clear statement-form positions."""
 import logging
+from collections.abc import Callable
 
 from crewai import Agent, Crew, Task
 from pydantic import BaseModel
 
-from app.agents import make_llm
+from app.agents import make_llm, _ChunkListener
+from app.config import settings
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -17,12 +19,15 @@ class PositionPair(BaseModel):
     against_statement: str
 
 
-def generate_positions(topic: str) -> PositionPair:
+def generate_positions(
+    topic: str,
+    on_chunk: Callable[[str], None] | None = None,
+) -> PositionPair:
     """Return a for/against position pair for the given debate topic."""
     template = load_template("position")
     prompt = template.format(topic=topic)
 
-    llm = make_llm()
+    llm = make_llm(model=settings.ollama_position_model)
     agent = Agent(
         role="Debate Facilitator",
         goal="Convert the debate topic into two clear, concise, statement-form positions.",
@@ -45,6 +50,9 @@ def generate_positions(topic: str) -> PositionPair:
         output_pydantic=PositionPair,
     )
 
+    _listener = (
+        _ChunkListener(str(agent.id), on_chunk) if on_chunk else None
+    )  # noqa: F841
     crew = Crew(agents=[agent], tasks=[task], verbose=False)
     result = crew.kickoff()
 

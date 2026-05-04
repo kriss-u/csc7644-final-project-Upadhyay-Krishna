@@ -5,6 +5,7 @@ class Settings(BaseSettings):
     database_url: str
     ollama_base_url: str = "http://ollama:11434"
     ollama_model: str = "gemma4:e4b"
+    ollama_position_model: str = "gemma3:1b"
     ollama_thinking: bool = True  # set False to suppress <think> blocks on capable models
     ollama_num_gpu: int | None = None  # explicit GPU layer count; if unset, Ollama decides
     ollama_num_thread: int | None = None  # explicit CPU thread count; if unset, Ollama decides
