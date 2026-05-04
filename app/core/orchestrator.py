@@ -132,7 +132,9 @@ def _format_history(turns: list[Turn]) -> str:
     """Render a list of Turn rows as a readable string for prompt injection."""
     lines = []
     for t in turns:
-        lines.append(f"[{t.role.upper()}]: {t.content}")
+        ts = t.created_at.strftime("%Y-%m-%d %H:%M") if t.created_at else ""
+        prefix = f"[{t.role.upper()} @ {ts}]" if ts else f"[{t.role.upper()}]"
+        lines.append(f"{prefix}: {t.content}")
     return "\n".join(lines)
 
 
@@ -168,6 +170,66 @@ def _build_evaluator_history(all_turns: list[Turn]) -> str:
     return run_summarizer(
         _format_history([t for t in all_turns if t.role in ("user", "opponent")])
     )
+
+
+def _is_context_limit_error(exc: Exception) -> bool:
+    """Return True if the exception signals an LLM context-window overflow."""
+    try:
+        import litellm
+
+        if isinstance(exc, litellm.ContextWindowExceededError):
+            return True
+    except ImportError:
+        pass
+    msg = str(exc).lower()
+    return any(
+        k in msg
+        for k in (
+            "context length",
+            "context_length",
+            "context window",
+            "context_length_exceeded",
+            "maximum context",
+            "num_ctx",
+            "too many tokens",
+            "token limit",
+        )
+    )
+
+
+def _force_compress(session_id: uuid.UUID) -> None:
+    """Summarize all active conversation turns unconditionally (used after context-limit errors)."""
+    with SessionLocal() as db:
+        turns = (
+            db.query(Turn)
+            .filter(
+                Turn.session_id == session_id,
+                Turn.is_archived.is_(False),
+                Turn.role.in_(["user", "opponent", "coach"]),
+            )
+            .order_by(Turn.created_at)
+            .all()
+        )
+    if not turns:
+        return
+    logger.warning("Force-compressing session %s after context-limit error.", session_id)
+    summary = run_summarizer(_format_history(turns))
+    with SessionLocal() as db:
+        db.add(
+            Turn(
+                session_id=session_id,
+                role="summarizer",
+                content=summary,
+                token_count=token_counter.count_tokens(summary),
+                is_archived=False,
+                created_at=datetime.utcnow(),
+            )
+        )
+        for turn in turns:
+            turn_in_db = db.get(Turn, turn.id)
+            if turn_in_db:
+                turn_in_db.is_archived = True
+        db.commit()
 
 
 def _compress_if_needed(session_id: uuid.UUID) -> None:
@@ -391,9 +453,27 @@ def handle_turn(
             )
         history_text = _build_evaluator_history(all_turns)
         user_position = _extract_user_position(all_turns)
-        evaluation = run_evaluator(
-            history_text, user_position=user_position, on_chunk=on_chunk
-        )
+        try:
+            evaluation = run_evaluator(
+                history_text, user_position=user_position, on_chunk=on_chunk
+            )
+        except Exception as exc:
+            if not _is_context_limit_error(exc):
+                raise
+            logger.warning("Context limit during evaluation — retrying with compressed history.")
+            _force_compress(session_id)
+            with SessionLocal() as db:
+                all_turns = (
+                    db.query(Turn)
+                    .filter(Turn.session_id == session_id)
+                    .order_by(Turn.created_at)
+                    .all()
+                )
+            history_text = _build_evaluator_history(all_turns)
+            user_position = _extract_user_position(all_turns)
+            evaluation = run_evaluator(
+                history_text, user_position=user_position, on_chunk=on_chunk
+            )
 
         with SessionLocal() as db:
             eval_row = Evaluation(
@@ -440,15 +520,34 @@ def handle_turn(
     if mode == "opponent":
         if on_chunk:
             on_chunk("\nOpponent: ")
-        opponent_output = run_opponent(
-            topic=topic,
-            user_input=clean_input,
-            history=history_text,
-            user_position=user_position,
-            opponent_position=opponent_position,
-            on_chunk=on_chunk,
-            plain_text=plain_text,
-        )
+        try:
+            opponent_output = run_opponent(
+                topic=topic,
+                user_input=clean_input,
+                history=history_text,
+                user_position=user_position,
+                opponent_position=opponent_position,
+                on_chunk=on_chunk,
+                plain_text=plain_text,
+            )
+        except Exception as exc:
+            if not _is_context_limit_error(exc):
+                raise
+            logger.warning("Context limit during opponent turn — compressing and retrying.")
+            _force_compress(session_id)
+            active_turns = token_counter.get_oldest_active_turns(session_id)
+            history_text = _format_history(active_turns)
+            user_position = _extract_user_position(active_turns)
+            opponent_position = _extract_opponent_position(active_turns)
+            opponent_output = run_opponent(
+                topic=topic,
+                user_input=clean_input,
+                history=history_text,
+                user_position=user_position,
+                opponent_position=opponent_position,
+                on_chunk=on_chunk,
+                plain_text=plain_text,
+            )
         with SessionLocal() as db:
             db.add(
                 Turn(
@@ -464,14 +563,31 @@ def handle_turn(
     else:  # "coach" (default for conversational)
         if on_chunk:
             on_chunk("\nCoach: ")
-        coach_output = run_coach(
-            topic=topic,
-            user_input=clean_input,
-            history=history_text,
-            user_position=user_position,
-            on_chunk=on_chunk,
-            plain_text=plain_text,
-        )
+        try:
+            coach_output = run_coach(
+                topic=topic,
+                user_input=clean_input,
+                history=history_text,
+                user_position=user_position,
+                on_chunk=on_chunk,
+                plain_text=plain_text,
+            )
+        except Exception as exc:
+            if not _is_context_limit_error(exc):
+                raise
+            logger.warning("Context limit during coach turn — compressing and retrying.")
+            _force_compress(session_id)
+            active_turns = token_counter.get_oldest_active_turns(session_id)
+            history_text = _format_history(active_turns)
+            user_position = _extract_user_position(active_turns)
+            coach_output = run_coach(
+                topic=topic,
+                user_input=clean_input,
+                history=history_text,
+                user_position=user_position,
+                on_chunk=on_chunk,
+                plain_text=plain_text,
+            )
         with SessionLocal() as db:
             db.add(
                 Turn(
@@ -484,8 +600,5 @@ def handle_turn(
                 )
             )
             db.commit()
-
-    # Compress again after writing new turns
-    _compress_if_needed(session_id)
 
     return TurnResult(opponent=opponent_output, coach=coach_output, evaluation=None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import queue
 import threading
@@ -12,7 +13,6 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import streamlit as st
-import streamlit.components.v1 as components
 from streamlit_javascript import st_javascript
 
 from app.agents.position import PositionPair, generate_positions
@@ -371,49 +371,33 @@ def _thinking_html() -> str:
 
 
 def _copy_button(content: str, key: str) -> None:
-    """Render a single-click JS copy-to-clipboard button via an HTML component."""
-    # Use a <script> block to hold the text — avoids breaking the onclick=""
-    # attribute when json.dumps produces a string whose outer double-quotes
-    # clash with the HTML attribute delimiter.
+    """Render a single-click JS copy-to-clipboard button via an iframe."""
     c_json = json.dumps(content).replace("</", "<\\/")
-    components.html(
-        f"""<!DOCTYPE html>
-<html><head><style>
-body {{ margin: 0; padding: 0; background: transparent; }}
-button {{
-  background: none;
-  border: 1px solid rgba(120,120,120,0.28);
-  border-radius: 5px;
-  cursor: pointer;
-  font-size: 11px;
-  padding: 2px 7px;
-  color: rgba(110,110,110,0.8);
-  font-family: sans-serif;
-  transition: all 0.15s;
-}}
-button:hover {{ background: rgba(120,120,120,0.1); color: rgba(40,40,40,0.9); }}
-</style></head>
-<body>
-<script>var _cpTxt = {c_json};</script>
-<button onclick="(function(btn){{
-  var txt=_cpTxt;
-  function fb(){{
-    var ta=document.createElement('textarea');
-    ta.value=txt; ta.style.position='fixed'; ta.style.left='-9999px';
-    document.body.appendChild(ta); ta.select();
-    document.execCommand('copy'); document.body.removeChild(ta);
-    btn.textContent='✓'; setTimeout(function(){{btn.textContent='📋';}},1400);
-  }}
-  if(navigator.clipboard){{
-    navigator.clipboard.writeText(txt).then(function(){{
-      btn.textContent='✓'; setTimeout(function(){{btn.textContent='📋';}},1400);
-    }}).catch(fb);
-  }} else {{ fb(); }}
-}})(this)">📋</button>
-</body></html>""",
-        height=28,
-        scrolling=False,
+    html = (
+        "<!DOCTYPE html>"
+        "<html><head><style>"
+        "body{margin:0;padding:0;background:transparent;}"
+        "button{background:none;border:1px solid rgba(120,120,120,0.28);"
+        "border-radius:5px;cursor:pointer;font-size:11px;padding:2px 7px;"
+        "color:rgba(110,110,110,0.8);font-family:sans-serif;transition:all 0.15s;}"
+        "button:hover{background:rgba(120,120,120,0.1);color:rgba(40,40,40,0.9);}"
+        "</style></head><body>"
+        f"<script>var _cpTxt={c_json};</script>"
+        "<button onclick=\"(function(btn){"
+        "var txt=_cpTxt;"
+        "function fb(){var ta=document.createElement('textarea');"
+        "ta.value=txt;ta.style.position='fixed';ta.style.left='-9999px';"
+        "document.body.appendChild(ta);ta.select();"
+        "document.execCommand('copy');document.body.removeChild(ta);"
+        "btn.textContent='✓';setTimeout(function(){btn.textContent='📋';},1400);}"
+        "if(navigator.clipboard){navigator.clipboard.writeText(txt).then(function(){"
+        "btn.textContent='✓';setTimeout(function(){btn.textContent='📋';},1400);"
+        "}).catch(fb);}else{fb();}"
+        "})(this)\">📋</button>"
+        "</body></html>"
     )
+    src = "data:text/html;base64," + base64.b64encode(html.encode()).decode()
+    st.iframe(src=src, height=28, scrolling=False)
 
 
 # ── Stage: setup ──────────────────────────────────────────────────────────────
@@ -650,8 +634,9 @@ def _render_message(msg: dict, idx: int, last_user_idx: int, total: int) -> None
     content = msg["content"]
 
     if role == "summarizer":
-        with st.expander("📄 Older context was compressed", expanded=False):
-            st.caption(content)
+        with st.chat_message("assistant", avatar="📄"):
+            st.markdown("**Summarizer**")
+            st.write(content)
         return
 
     if role == "user":
@@ -718,34 +703,64 @@ def render_debate() -> None:
             st.markdown("**Evaluator**")
             _eval_thinking_ph = st.empty()
             _eval_thinking_ph.markdown(_thinking_html(), unsafe_allow_html=True)
-            st.write_stream(
-                _stream_with_indicator(
-                    _stream_gen(
-                        orchestrator.handle_turn,
-                        session_id,
-                        "/exit",
-                        result_box=rb_ev,
-                        skip_label=True,
-                    ),
-                    _eval_thinking_ph,
-                )
-            )
+            _eval_stream_ph = st.empty()
+
+            # Stream raw LLM output — skip_label=False because handle_turn sends
+            # no "Evaluator: " prefix chunk before run_evaluator, so first real
+            # token must not be dropped.
+            raw_chunks: list[str] = []
+            for chunk in _stream_with_indicator(
+                _stream_gen(
+                    orchestrator.handle_turn,
+                    session_id,
+                    "/exit",
+                    result_box=rb_ev,
+                    skip_label=False,
+                ),
+                _eval_thinking_ph,
+            ):
+                raw_chunks.append(chunk)
+                _eval_stream_ph.markdown("".join(raw_chunks))
+
             _eval_thinking_ph.empty()
+            _eval_stream_ph.empty()
 
-        if "err" in rb_ev:
-            st.error(str(rb_ev["err"]))
-            st.session_state.evaluating = False
-            return
+            if "err" in rb_ev:
+                st.error(str(rb_ev["err"]))
+                st.session_state.evaluating = False
+                st.rerun()
+                return
 
-        turn_result = rb_ev.get("ok")
-        if turn_result is not None and turn_result.evaluation is not None:
-            st.session_state.evaluating = False
-            st.session_state.evaluation = turn_result.evaluation
-            st.session_state.stage = "evaluation"
-            st.rerun()
-        else:
-            st.error("Evaluation returned no data. Please try again.")
-            st.session_state.evaluating = False
+            turn_result = rb_ev.get("ok")
+            if turn_result is not None and turn_result.evaluation is not None:
+                ev = turn_result.evaluation
+                _eval_scores = [
+                    ("Clarity", ev.clarity),
+                    ("Logical Consistency", ev.logical_consistency),
+                    ("Evidence Quality", ev.evidence_quality),
+                    ("Rebuttal Strength", ev.rebuttal_strength),
+                ]
+                _eval_cols = st.columns(4)
+                for _col, (_name, _score) in zip(_eval_cols, _eval_scores):
+                    _pct = _score / 5.0
+                    _bar = "#4CAF50" if _pct >= 0.8 else ("#F5A623" if _pct >= 0.5 else "#888")
+                    with _col:
+                        st.metric(label=_name, value=f"{_score} / 5")
+                        st.markdown(
+                            f'<span style="color:{_bar};font-size:1.5rem">{"█" * _score}</span>'
+                            f'<span style="color:#555;font-size:1.5rem">{"░" * (5 - _score)}</span>',
+                            unsafe_allow_html=True,
+                        )
+                st.markdown("<hr style='margin:12px 0;opacity:0.15'>", unsafe_allow_html=True)
+                st.write(ev.summary)
+
+                st.session_state.evaluating = False
+                st.session_state.evaluation = turn_result.evaluation
+                st.session_state.stage = "evaluation"
+                st.rerun()
+            else:
+                st.error("Evaluation returned no data. Please try again.")
+                st.session_state.evaluating = False
         return
 
     # ── LLM opening (opponent mode, llm starts) ──
@@ -865,7 +880,8 @@ def render_debate() -> None:
     if turn_result is not None and turn_result.evaluation is not None:
         st.session_state.evaluation = turn_result.evaluation
         st.session_state.stage = "evaluation"
-        st.rerun()
+
+    st.rerun()
 
 
 def _run_evaluation(session_id: uuid.UUID) -> None:
@@ -1108,8 +1124,9 @@ def render_view_session() -> None:
     else:
         for role, content in turns_data:
             if role == "summarizer":
-                with st.expander("📄 Older context was compressed", expanded=False):
-                    st.caption(content)
+                with st.chat_message("assistant", avatar="📄"):
+                    st.markdown("**Summarizer**")
+                    st.write(content)
             elif role == "user":
                 with st.chat_message("user"):
                     st.write(content)
