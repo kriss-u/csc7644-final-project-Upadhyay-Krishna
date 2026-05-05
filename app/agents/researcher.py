@@ -68,7 +68,11 @@ def run_researcher(
         num_arguments=num_arguments,
     )
 
-    llm = make_llm(model=settings.ollama_research_model)
+    llm = make_llm(
+        model=settings.ollama_research_model,
+        thinking=settings.ollama_thinking_researcher,
+        kv_cache_type=settings.ollama_kv_cache_type,
+    )
     agent = Agent(
         role="Debate Researcher",
         goal=(

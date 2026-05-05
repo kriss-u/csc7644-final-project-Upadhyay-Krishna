@@ -19,13 +19,17 @@ def count_tokens(text: str) -> int:
 
 def count_active(session_id: uuid.UUID) -> int:
     """
-    Sum the token counts of all non-archived turns for a session.
+    Sum the token counts of conversational turns for a session.
     Falls back to counting tokens in content if token_count is not stored.
     """
     with SessionLocal() as db:
         turns = (
             db.query(Turn)
-            .filter(Turn.session_id == session_id, Turn.is_archived.is_(False))
+            .filter(
+                Turn.session_id == session_id,
+                Turn.is_archived.is_(False),
+                Turn.role.in_(["user", "opponent", "coach", "summarizer"]),
+            )
             .all()
         )
 

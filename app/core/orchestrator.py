@@ -232,15 +232,24 @@ def _force_compress(session_id: uuid.UUID) -> None:
         db.commit()
 
 
-def _compress_if_needed(session_id: uuid.UUID) -> None:
+def _compress_if_needed(
+    session_id: uuid.UUID,
+    on_chunk: Callable[[str], None] | None = None,
+) -> None:
     """Run the Summarizer if active token count exceeds the threshold."""
     if not token_counter.exceeds_threshold(session_id):
         return
 
     logger.info("Token threshold exceeded for session %s — compressing.", session_id)
-    active_turns = token_counter.get_oldest_active_turns(session_id)
-    turns_text = _format_history(active_turns)
-    summary = run_summarizer(turns_text)
+    all_active = token_counter.get_oldest_active_turns(session_id)
+    # Only compress conversational turns — system/meta/researcher turns must never
+    # be archived or position context is permanently lost.
+    turns_to_compress = [t for t in all_active if t.role in ("user", "opponent", "coach")]
+    if not turns_to_compress:
+        return
+
+    turns_text = _format_history(turns_to_compress)
+    summary = run_summarizer(turns_text, on_chunk=on_chunk)
 
     with SessionLocal() as db:
         # Write the summary row
@@ -254,13 +263,71 @@ def _compress_if_needed(session_id: uuid.UUID) -> None:
         )
         db.add(summary_turn)
 
-        # Archive the turns that were summarised
-        for turn in active_turns:
+        # Archive only the conversational turns that were summarised
+        for turn in turns_to_compress:
             turn_in_db = db.get(Turn, turn.id)
             if turn_in_db:
                 turn_in_db.is_archived = True
 
         db.commit()
+
+
+def rollback_last_user_turn(session_id: uuid.UUID) -> None:
+    """Undo a failed turn: delete the last user turn and anything created after it.
+
+    Also unarchives any turns that were compressed during the failed turn (i.e.,
+    archived turns whose summarizer was deleted by this rollback).
+    """
+    with SessionLocal() as db:
+        last_user = (
+            db.query(Turn)
+            .filter(Turn.session_id == session_id, Turn.role == "user")
+            .order_by(Turn.created_at.desc())
+            .first()
+        )
+        if last_user is None:
+            return
+
+        cutoff = last_user.created_at
+
+        # Delete the failed user turn and anything created during that same turn
+        # (summarizer, and any partial coach/opponent that may have been written).
+        (
+            db.query(Turn)
+            .filter(
+                Turn.session_id == session_id,
+                Turn.created_at >= cutoff,
+                Turn.role.in_(["user", "coach", "opponent", "summarizer"]),
+            )
+            .delete(synchronize_session=False)
+        )
+
+        # Unarchive turns that are now "orphaned" — their summarizer was just deleted.
+        surviving_summarizer_timestamps = [
+            row.created_at
+            for row in db.query(Turn.created_at)
+            .filter(
+                Turn.session_id == session_id,
+                Turn.role == "summarizer",
+                Turn.created_at < cutoff,
+            )
+            .all()
+        ]
+
+        for archived in (
+            db.query(Turn)
+            .filter(
+                Turn.session_id == session_id,
+                Turn.is_archived.is_(True),
+            )
+            .all()
+        ):
+            covered = any(ts > archived.created_at for ts in surviving_summarizer_timestamps)
+            if not covered:
+                archived.is_archived = False
+
+        db.commit()
+    logger.info("Rolled back last user turn for session %s.", session_id)
 
 
 def update_session_mode(session_id: uuid.UUID, mode: str) -> None:
@@ -506,7 +573,20 @@ def handle_turn(
         db.commit()
 
     # Compress if needed before running agents
-    _compress_if_needed(session_id)
+    if token_counter.exceeds_threshold(session_id):
+        def _sum_chunk(text: str) -> None:
+            if on_chunk:
+                on_chunk(f"__SUM_CHUNK__:{text}")
+
+        if on_chunk:
+            on_chunk("__STATUS__:Summarizing conversation history…")
+            on_chunk("__SUM_START__")
+        _compress_if_needed(session_id, on_chunk=_sum_chunk)
+        if on_chunk:
+            on_chunk("__SUM_END__")
+            on_chunk("__STATUS__:Thinking…")
+    else:
+        _compress_if_needed(session_id)
 
     # Fetch active history for agents
     active_turns = token_counter.get_oldest_active_turns(session_id)

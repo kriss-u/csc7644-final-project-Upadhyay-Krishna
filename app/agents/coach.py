@@ -5,6 +5,7 @@ from collections.abc import Callable
 from crewai import Agent, Task
 
 from app.agents import make_llm, run_crew
+from app.config import settings
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -32,7 +33,7 @@ def run_coach(
         format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
     )
 
-    llm = make_llm()
+    llm = make_llm(model=settings.ollama_coach_model, thinking=settings.ollama_thinking_coach, kv_cache_type=settings.ollama_kv_cache_type)
     agent = Agent(
         role="Debate Coach",
         goal="Evaluate the user's argument quality and give constructive feedback.",

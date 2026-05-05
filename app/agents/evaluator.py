@@ -114,7 +114,7 @@ def run_evaluator(
     template = load_template("evaluator")
     prompt = template.format(history=history_text, user_position=user_position)
 
-    llm = make_llm(model=settings.ollama_evaluator_model)
+    llm = make_llm(model=settings.ollama_evaluator_model, thinking=settings.ollama_thinking_evaluator, kv_cache_type=settings.ollama_kv_cache_type)
     agent = Agent(
         role="Debate Evaluator",
         goal="Score the user's overall debate performance across the full session.",

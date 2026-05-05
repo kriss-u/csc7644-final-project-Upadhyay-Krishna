@@ -199,6 +199,25 @@ st.markdown(
         gap: 4px;
         margin-top: 4px;
     }
+
+    /* ── Retry button — match copy-button iframe style ── */
+    [data-testid="stChatMessage"] [data-testid="stBaseButton-secondary"] {
+        background: none !important;
+        border: 1px solid rgba(120,120,120,0.28) !important;
+        border-radius: 5px !important;
+        font-size: 11px !important;
+        padding: 2px 7px !important;
+        color: rgba(110,110,110,0.8) !important;
+        min-height: unset !important;
+        height: 28px !important;
+        line-height: 1 !important;
+        box-shadow: none !important;
+        font-family: sans-serif !important;
+    }
+    [data-testid="stChatMessage"] [data-testid="stBaseButton-secondary"]:hover {
+        background: rgba(120,120,120,0.1) !important;
+        color: rgba(40,40,40,0.9) !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -295,16 +314,28 @@ class _ThinkStripper:
 
 # ── Streaming helper ───────────────────────────────────────────────────────────
 
+_STATUS_PREFIX = "__STATUS__:"
+_SUM_START = "__SUM_START__"
+_SUM_END = "__SUM_END__"
+_SUM_CHUNK_PREFIX = "__SUM_CHUNK__:"
+
 
 def _stream_gen(
     fn,
     *args,
     result_box: dict,
     skip_label: bool = True,
+    placeholder=None,
+    summarizer_ph=None,
     **kwargs,
 ) -> Generator[str, None, None]:
     """Run fn in a background thread and stream its on_chunk output.
-    Strips <think> blocks and skips the first role-label chunk."""
+
+    Strips <think> blocks and skips the first role-label chunk.
+    __STATUS__: chunks update *placeholder*.
+    __SUM_START__ / __SUM_CHUNK__: / __SUM_END__ chunks stream the summarizer
+    output live into *summarizer_ph* without being yielded to the caller.
+    """
     q: queue.Queue[str | None] = queue.Queue()
     stripper = _ThinkStripper()
 
@@ -324,10 +355,53 @@ def _stream_gen(
 
     first = True
     leading_done = False
+    # Summarizer streaming state
+    in_summarizer = False
+    sum_text = ""
+    sum_stripper = _ThinkStripper()
+
     while True:
         chunk = q.get()
         if chunk is None:
             break
+
+        # ── Summarizer protocol ──────────────────────────────────────────────
+        if chunk == _SUM_START:
+            in_summarizer = True
+            sum_text = ""
+            sum_stripper = _ThinkStripper()
+            if summarizer_ph is not None:
+                summarizer_ph.markdown(
+                    _summarizer_bubble_html(_thinking_html("Summarizing")),
+                    unsafe_allow_html=True,
+                )
+            continue
+
+        if chunk.startswith(_SUM_CHUNK_PREFIX):
+            raw = chunk[len(_SUM_CHUNK_PREFIX):]
+            cleaned_sum = sum_stripper.feed(raw)
+            sum_text += cleaned_sum
+            if summarizer_ph is not None and sum_text:
+                summarizer_ph.markdown(
+                    _summarizer_bubble_html(sum_text), unsafe_allow_html=True
+                )
+            continue
+
+        if chunk == _SUM_END:
+            in_summarizer = False
+            # Leave content visible; st.rerun() will replace it with the db bubble
+            continue
+
+        # ── Status update ────────────────────────────────────────────────────
+        if chunk.startswith(_STATUS_PREFIX):
+            if placeholder is not None:
+                status_text = chunk[len(_STATUS_PREFIX):]
+                placeholder.markdown(
+                    _thinking_html(status_text), unsafe_allow_html=True
+                )
+            continue
+
+        # ── Agent response chunks ────────────────────────────────────────────
         if first and skip_label:
             first = False
             continue
@@ -358,13 +432,26 @@ def _stream_with_indicator(
 # ── Thinking indicator HTML ────────────────────────────────────────────────────
 
 
-def _thinking_html() -> str:
+def _thinking_html(label: str = "Thinking") -> str:
     return (
         '<div class="thinking-indicator">'
-        "<span>Thinking</span>"
+        f"<span>{label}</span>"
         '<span class="thinking-dot">.</span>'
         '<span class="thinking-dot">.</span>'
         '<span class="thinking-dot">.</span>'
+        "</div>"
+    )
+
+
+def _summarizer_bubble_html(text: str) -> str:
+    """Inline summarizer bubble rendered into a placeholder during live streaming."""
+    return (
+        '<div style="display:flex;gap:0.75rem;padding:0.5rem 0;align-items:flex-start">'
+        '<div style="font-size:1.35rem;min-width:2.5rem;text-align:center;line-height:2.5rem">📄</div>'
+        '<div style="flex:1;min-width:0">'
+        '<div style="font-weight:600;margin-bottom:4px">Summarizer</div>'
+        f'<div style="opacity:0.85;font-size:0.92rem;line-height:1.55">{text}</div>'
+        "</div>"
         "</div>"
     )
 
@@ -630,7 +717,7 @@ def _render_session_sidebar_meta(
         )
 
 
-def _render_message(msg: dict, idx: int, last_user_idx: int, total: int) -> None:
+def _render_message(msg: dict, idx: int, last_user_idx: int) -> None:
     """Render one message from history with copy / retry inside the bubble."""
     role = msg["role"]
     content = msg["content"]
@@ -644,14 +731,20 @@ def _render_message(msg: dict, idx: int, last_user_idx: int, total: int) -> None
     if role == "user":
         with st.chat_message("user"):
             st.write(content)
-            # Copy button always shown; retry only on very last message overall
-            col_copy, col_retry, _ = st.columns([1, 1, 8])
+            is_last = idx == last_user_idx
+            if is_last:
+                col_copy, col_retry, _ = st.columns([1, 1, 8])
+            else:
+                col_copy, _ = st.columns([1, 9])
             with col_copy:
                 _copy_button(content, key=f"cu_{idx}")
-            if idx == last_user_idx and idx == total - 1:
+            if is_last:
                 with col_retry:
                     if st.button("↩", key=f"retry_{idx}", help="Retry this message"):
-                        st.session_state.messages = st.session_state.messages[:idx]
+                        orchestrator.rollback_last_user_turn(st.session_state.session_id)
+                        st.session_state.messages = orchestrator.load_all_display_turns(
+                            st.session_state.session_id
+                        )
                         st.session_state["_retry_msg"] = content
                         st.rerun()
     else:
@@ -698,7 +791,7 @@ def render_debate() -> None:
             (i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), -1
         )
         for i, msg in enumerate(msgs):
-            _render_message(msg, i, last_user_idx, total=len(msgs))
+            _render_message(msg, i, last_user_idx)
 
         rb_ev: dict = {}
         with st.chat_message("assistant", avatar="🎓"):
@@ -802,7 +895,7 @@ def render_debate() -> None:
         (i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), -1
     )
     for i, msg in enumerate(msgs):
-        _render_message(msg, i, last_user_idx, total=len(msgs))
+        _render_message(msg, i, last_user_idx)
 
     # ── Handle retry or fresh input ──
     retry_input: str | None = st.session_state.get("_retry_msg")
@@ -834,6 +927,10 @@ def render_debate() -> None:
     avatar = "🤖" if sub_mode == "opponent" else "🎓"
     label = agent_role.capitalize()
 
+    # Placeholder above the agent bubble — filled with live summarizer output
+    # if compression fires during this turn (replaced by proper bubble on rerun).
+    _summarizer_live_ph = st.empty()
+
     rb2: dict = {}
     full_response = ""
     with st.chat_message("assistant", avatar=avatar):
@@ -849,6 +946,8 @@ def render_debate() -> None:
                         user_input,
                         result_box=rb2,
                         skip_label=True,
+                        placeholder=_thinking_ph2,
+                        summarizer_ph=_summarizer_live_ph,
                     ),
                     _thinking_ph2,
                 )
@@ -869,6 +968,9 @@ def render_debate() -> None:
                 else str(full_response or "").strip()
             )
             _copy_button(_preview, key="ca_live")
+
+    # Clear the live summarizer placeholder — the proper db bubble renders on rerun.
+    _summarizer_live_ph.empty()
 
     # Reload all turns from DB — picks up the new user+agent rows and any
     # summarizer turns created by compression during handle_turn, while keeping

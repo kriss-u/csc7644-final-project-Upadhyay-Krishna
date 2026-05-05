@@ -8,7 +8,11 @@ from crewai.events import BaseEventListener, LLMStreamChunkEvent
 from app.config import settings
 
 
-def make_llm(model: str | None = None) -> LLM:
+def make_llm(
+    model: str | None = None,
+    thinking: bool | None = None,
+    kv_cache_type: str | None = None,
+) -> LLM:
     """Construct the shared LLM instance for all agents.
 
     Reads model, base URL, and thinking preference from settings.  The ``think``
@@ -18,9 +22,13 @@ def make_llm(model: str | None = None) -> LLM:
     The CrewAI LLM ``thinking`` constructor field is only forwarded correctly by
     litellm for Anthropic models.  ``stream=True`` enables token-by-token
     streaming via LLMStreamChunkEvent listeners.
+
+    ``thinking`` is an optional per-agent override; when None the global
+    ``settings.ollama_thinking`` value is used.
     """
+    effective_thinking = settings.ollama_thinking if thinking is None else thinking
     extra_body: dict = {}
-    if not settings.ollama_thinking:
+    if not effective_thinking:
         extra_body["think"] = False
     options: dict = {}
     if settings.ollama_num_gpu is not None:
@@ -29,6 +37,8 @@ def make_llm(model: str | None = None) -> LLM:
         options["num_thread"] = settings.ollama_num_thread
     if settings.ollama_num_ctx is not None:
         options["num_ctx"] = settings.ollama_num_ctx
+    if kv_cache_type is not None:
+        options["kv_cache_type"] = kv_cache_type
     if options:
         extra_body["options"] = options
 

@@ -7,17 +7,25 @@ Each statement must be a single declarative sentence that a debater can clearly 
 Do NOT use question form. Do NOT use hedging language like "may" or "could".
 
 DICHOTOMY REQUIREMENT:
-The two positions MUST be direct logical opposites — the FOR statement makes a specific claim about the topic, and the AGAINST statement must directly negate or contradict that exact claim. They must address the same core question. A debater arguing FOR should be arguing against the AGAINST position and vice versa.
+The FOR position affirms the topic's central claim exactly as stated (even if the topic is phrased negatively). The AGAINST position must be the direct logical negation of the FOR position — not a paraphrase, not a synonym, but the opposite claim. They must address the same core question. A debater arguing FOR should be arguing against the AGAINST position and vice versa.
 
 BAD example for topic "Is a hotdog a sandwich?":
-  for_statement: "A hotdog is a complete food."       ← wrong, this does not address the topic's claim
+  for_statement: "A hotdog is a complete food."       ← wrong, does not address the topic's claim
   against_statement: "A hotdog is not a sandwich."    ← correct, but the pair is not a dichotomy
+
+BAD example for topic "A true meritocracy is impossible within systematic inequality":
+  for_statement: "A true meritocracy is impossible to achieve within a society with systematic inequality."
+  against_statement: "Systematic inequality renders meritocracy unattainable."  ← WRONG: same claim rephrased, not a negation
 
 GOOD example for topic "Is a hotdog a sandwich?":
   for_statement: "A hotdog is a sandwich."
   against_statement: "A hotdog is not a sandwich."
 
-The for_statement should be the direct affirmative answer to the topic's core question. The against_statement must be the direct negation of the for_statement.
+GOOD example for topic "A true meritocracy is impossible within systematic inequality":
+  for_statement: "A true meritocracy is impossible to achieve within a society with systematic inequality."
+  against_statement: "A true meritocracy is achievable even within a society with systematic inequality."
+
+The for_statement restates the topic's core claim. The against_statement must directly contradict it — replace affirmatives with negatives and vice versa. Never paraphrase or reword the same claim.
 
 EXPECTED OUTPUT FORMAT:
 Return a JSON object with exactly two fields:

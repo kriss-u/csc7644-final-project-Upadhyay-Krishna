@@ -5,6 +5,7 @@ from collections.abc import Callable
 from crewai import Agent, Task
 
 from app.agents import make_llm, run_crew
+from app.config import settings
 from app.prompts import load_template
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ def run_opponent(
         format_instructions=_FMT_PLAIN if plain_text else _FMT_RICH,
     )
 
-    llm = make_llm()
+    llm = make_llm(model=settings.ollama_opponent_model, thinking=settings.ollama_thinking_opponent, kv_cache_type=settings.ollama_kv_cache_type)
     agent = Agent(
         role="Debate Opponent",
         goal="Challenge the user's argument with the single strongest possible counterargument.",
@@ -85,7 +86,7 @@ def run_opponent_opening(
         f"Debate topic: {topic}\n"
     )
 
-    llm = make_llm()
+    llm = make_llm(model=settings.ollama_opponent_model, thinking=settings.ollama_thinking_opponent, kv_cache_type=settings.ollama_kv_cache_type)
     agent = Agent(
         role="Debate Opponent",
         goal="Open the debate with the single strongest possible argument for your side.",
