@@ -27,7 +27,7 @@ def generate_positions(
     template = load_template("position")
     prompt = template.format(topic=topic)
 
-    llm = make_llm(model=settings.ollama_position_model, thinking=settings.ollama_thinking_position, kv_cache_type=settings.ollama_kv_cache_type)
+    llm = make_llm(model=settings.ollama_position_model, thinking=settings.ollama_thinking_position, kv_cache_type=settings.ollama_kv_cache_type, temperature=0)
     agent = Agent(
         role="Debate Facilitator",
         goal="Convert the debate topic into two clear, concise, statement-form positions.",

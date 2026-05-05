@@ -12,6 +12,7 @@ def make_llm(
     model: str | None = None,
     thinking: bool | None = None,
     kv_cache_type: str | None = None,
+    temperature: float | None = None,
 ) -> LLM:
     """Construct the shared LLM instance for all agents.
 
@@ -45,6 +46,9 @@ def make_llm(
     kwargs: dict = {}
     if extra_body:
         kwargs["extra_body"] = extra_body
+
+    if temperature is not None:
+        kwargs["temperature"] = temperature
 
     return LLM(
         model=f"ollama/{model or settings.ollama_model}",
